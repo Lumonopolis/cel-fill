@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  typescript-and-wasm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install TypeScript, typecheck, build, test, and pack
+        working-directory: packages/cel-fill-core
+        run: |
+          npm install
+          npm run typecheck
+          npm run build
+          npm test
+          npm pack --dry-run
+      - name: Verify Studio vendored WASM matches core WASM
+        run: cmp -s packages/cel-fill-core/src/cel_fill_accel.wasm web/vendor/cel-fill-core/cel_fill_accel.wasm
+
+  python-and-parity:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install Python package and test dependencies
+        run: |
+          python -m pip install --upgrade pip build
+          python -m pip install -e ".[dev]"
+      - name: Run 3-way parity, exporter, CLI, and Krita plugin tests
+        run: pytest -s tests/test_cel_fill.py tests/test_exporters_and_krita.py
+      - name: Build sdist + wheel and smoke-test isolated wheel install
+        run: |
+          python -m build --outdir dist
+          python -m venv /tmp/smoke-venv
+          /tmp/smoke-venv/bin/pip install --no-deps dist/cel_fill-*.whl
+          /tmp/smoke-venv/bin/pip install numpy pillow
+          /tmp/smoke-venv/bin/cel-fill --help
+          /tmp/smoke-venv/bin/python -c "import numpy as np; from cel_fill import analyze_frame; f = analyze_frame(np.full((64,64), 255, dtype=np.uint8)); assert f.n_regions == 1"

@@ -1,0 +1,864 @@
+{
+  "demos": [
+    {
+      "id": "ochy",
+      "title": "Ochy-Bala",
+      "width": 768,
+      "height": 480,
+      "frames": 12,
+      "fps": 10,
+      "defaultGapPx": 12,
+      "sheet": "demos/ochy_sheet.png",
+      "creditShort": "Ochy-Bala \u00b7 CC-BY 4.0",
+      "credit": "Ochy-Bala \u2014 Episode 1 by Anastasia Maizhegisheva / Morevna Project (CC-BY 4.0)",
+      "license": "CC-BY 4.0",
+      "licenseUrl": "https://creativecommons.org/licenses/by/4.0/",
+      "sourceUrl": "https://gitlab.com/OpenSourceAnimation/ochy-bala-ep01",
+      "sourceScene": "project/scenes/014/extras/C.*.tif",
+      "palette": [
+        {
+          "id": 1,
+          "name": "Skin",
+          "hex": "#f4bc9c"
+        },
+        {
+          "id": 2,
+          "name": "Hair",
+          "hex": "#5b3835"
+        },
+        {
+          "id": 3,
+          "name": "Armor",
+          "hex": "#7e7ca3"
+        },
+        {
+          "id": 4,
+          "name": "Tunic",
+          "hex": "#b0aecc"
+        },
+        {
+          "id": 5,
+          "name": "Crimson",
+          "hex": "#c24168"
+        },
+        {
+          "id": 6,
+          "name": "Gold",
+          "hex": "#f29b38"
+        },
+        {
+          "id": 7,
+          "name": "Leather",
+          "hex": "#8c5438"
+        }
+      ],
+      "seedPoints0": [
+        {
+          "x": 352,
+          "y": 353,
+          "label": 4
+        },
+        {
+          "x": 396,
+          "y": 479,
+          "label": 4
+        },
+        {
+          "x": 268,
+          "y": 329,
+          "label": 4
+        },
+        {
+          "x": 374,
+          "y": 172,
+          "label": 1
+        },
+        {
+          "x": 322,
+          "y": 175,
+          "label": 2
+        },
+        {
+          "x": 351,
+          "y": 92,
+          "label": 3
+        },
+        {
+          "x": 269,
+          "y": 417,
+          "label": 5
+        },
+        {
+          "x": 315,
+          "y": 263,
+          "label": 3
+        },
+        {
+          "x": 448,
+          "y": 256,
+          "label": 3
+        },
+        {
+          "x": 404,
+          "y": 308,
+          "label": 6
+        },
+        {
+          "x": 355,
+          "y": 419,
+          "label": 1
+        },
+        {
+          "x": 563,
+          "y": 271,
+          "label": 1
+        },
+        {
+          "x": 399,
+          "y": 122,
+          "label": 2
+        },
+        {
+          "x": 298,
+          "y": 360,
+          "label": 4
+        },
+        {
+          "x": 364,
+          "y": 238,
+          "label": 1
+        },
+        {
+          "x": 423,
+          "y": 213,
+          "label": 2
+        },
+        {
+          "x": 528,
+          "y": 316,
+          "label": 4
+        },
+        {
+          "x": 502,
+          "y": 317,
+          "label": 5
+        },
+        {
+          "x": 490,
+          "y": 421,
+          "label": 7
+        },
+        {
+          "x": 314,
+          "y": 58,
+          "label": 5
+        },
+        {
+          "x": 371,
+          "y": 122,
+          "label": 2
+        },
+        {
+          "x": 455,
+          "y": 450,
+          "label": 7
+        },
+        {
+          "x": 300,
+          "y": 396,
+          "label": 5
+        },
+        {
+          "x": 546,
+          "y": 291,
+          "label": 5
+        },
+        {
+          "x": 409,
+          "y": 230,
+          "label": 2
+        },
+        {
+          "x": 265,
+          "y": 259,
+          "label": 3
+        },
+        {
+          "x": 280,
+          "y": 392,
+          "label": 5
+        },
+        {
+          "x": 453,
+          "y": 428,
+          "label": 6
+        },
+        {
+          "x": 533,
+          "y": 397,
+          "label": 6
+        },
+        {
+          "x": 307,
+          "y": 330,
+          "label": 4
+        },
+        {
+          "x": 328,
+          "y": 408,
+          "label": 5
+        },
+        {
+          "x": 363,
+          "y": 139,
+          "label": 2
+        },
+        {
+          "x": 344,
+          "y": 204,
+          "label": 2
+        },
+        {
+          "x": 534,
+          "y": 299,
+          "label": 5
+        },
+        {
+          "x": 397,
+          "y": 219,
+          "label": 1
+        },
+        {
+          "x": 302,
+          "y": 234,
+          "label": 2
+        },
+        {
+          "x": 338,
+          "y": 226,
+          "label": 2
+        },
+        {
+          "x": 391,
+          "y": 98,
+          "label": 6
+        },
+        {
+          "x": 326,
+          "y": 71,
+          "label": 5
+        },
+        {
+          "x": 414,
+          "y": 319,
+          "label": 6
+        },
+        {
+          "x": 428,
+          "y": 156,
+          "label": 2
+        },
+        {
+          "x": 449,
+          "y": 462,
+          "label": 7
+        },
+        {
+          "x": 315,
+          "y": 404,
+          "label": 5
+        },
+        {
+          "x": 312,
+          "y": 237,
+          "label": 2
+        },
+        {
+          "x": 350,
+          "y": 177,
+          "label": 2
+        },
+        {
+          "x": 591,
+          "y": 251,
+          "label": 1
+        },
+        {
+          "x": 367,
+          "y": 148,
+          "label": 1
+        },
+        {
+          "x": 412,
+          "y": 142,
+          "label": 1
+        },
+        {
+          "x": 374,
+          "y": 147,
+          "label": 1
+        }
+      ]
+    },
+    {
+      "id": "morph",
+      "title": "Armor Morph",
+      "width": 768,
+      "height": 480,
+      "frames": 9,
+      "fps": 8,
+      "defaultGapPx": 10,
+      "sheet": "demos/morph_sheet.png",
+      "creditShort": "Ochy-Bala \u00b7 CC-BY 4.0",
+      "credit": "Ochy-Bala \u2014 Episode 1 by Anastasia Maizhegisheva / Morevna Project (CC-BY 4.0)",
+      "license": "CC-BY 4.0",
+      "licenseUrl": "https://creativecommons.org/licenses/by/4.0/",
+      "sourceUrl": "https://gitlab.com/OpenSourceAnimation/ochy-bala-ep01",
+      "sourceScene": "project/scenes/092/extras/A.*.tif",
+      "palette": [
+        {
+          "id": 1,
+          "name": "Skin",
+          "hex": "#f4bc9c"
+        },
+        {
+          "id": 2,
+          "name": "Hair",
+          "hex": "#5b3835"
+        },
+        {
+          "id": 3,
+          "name": "Armor",
+          "hex": "#7e7ca3"
+        },
+        {
+          "id": 4,
+          "name": "Tunic",
+          "hex": "#b0aecc"
+        },
+        {
+          "id": 5,
+          "name": "Crimson",
+          "hex": "#c24168"
+        },
+        {
+          "id": 6,
+          "name": "Gold",
+          "hex": "#f29b38"
+        },
+        {
+          "id": 7,
+          "name": "Leather",
+          "hex": "#8c5438"
+        }
+      ],
+      "seedPoints0": [
+        {
+          "x": 431,
+          "y": 479,
+          "label": 4
+        },
+        {
+          "x": 302,
+          "y": 392,
+          "label": 4
+        },
+        {
+          "x": 377,
+          "y": 273,
+          "label": 1
+        },
+        {
+          "x": 371,
+          "y": 192,
+          "label": 2
+        },
+        {
+          "x": 411,
+          "y": 127,
+          "label": 3
+        },
+        {
+          "x": 394,
+          "y": 406,
+          "label": 5
+        },
+        {
+          "x": 398,
+          "y": 333,
+          "label": 1
+        },
+        {
+          "x": 347,
+          "y": 288,
+          "label": 2
+        },
+        {
+          "x": 431,
+          "y": 234,
+          "label": 1
+        },
+        {
+          "x": 381,
+          "y": 342,
+          "label": 5
+        },
+        {
+          "x": 360,
+          "y": 311,
+          "label": 2
+        },
+        {
+          "x": 335,
+          "y": 249,
+          "label": 2
+        },
+        {
+          "x": 354,
+          "y": 293,
+          "label": 2
+        },
+        {
+          "x": 467,
+          "y": 266,
+          "label": 2
+        },
+        {
+          "x": 451,
+          "y": 222,
+          "label": 2
+        },
+        {
+          "x": 490,
+          "y": 433,
+          "label": 4
+        },
+        {
+          "x": 325,
+          "y": 265,
+          "label": 2
+        },
+        {
+          "x": 343,
+          "y": 309,
+          "label": 2
+        }
+      ]
+    },
+    {
+      "id": "warrior",
+      "title": "Altai Warrior",
+      "width": 768,
+      "height": 480,
+      "frames": 12,
+      "fps": 10,
+      "defaultGapPx": 12,
+      "sheet": "demos/warrior_sheet.png",
+      "creditShort": "Ochy-Bala \u00b7 CC-BY 4.0",
+      "credit": "Ochy-Bala \u2014 Episode 1 by Anastasia Maizhegisheva / Morevna Project (CC-BY 4.0)",
+      "license": "CC-BY 4.0",
+      "licenseUrl": "https://creativecommons.org/licenses/by/4.0/",
+      "sourceUrl": "https://gitlab.com/OpenSourceAnimation/ochy-bala-ep01",
+      "sourceScene": "project/scenes/089/extras/A.*.tif",
+      "palette": [
+        {
+          "id": 1,
+          "name": "Skin",
+          "hex": "#f0b996"
+        },
+        {
+          "id": 2,
+          "name": "Beard",
+          "hex": "#3b3540"
+        },
+        {
+          "id": 3,
+          "name": "Tunic",
+          "hex": "#e5d5bc"
+        },
+        {
+          "id": 4,
+          "name": "Sash",
+          "hex": "#b9414a"
+        },
+        {
+          "id": 5,
+          "name": "Pants",
+          "hex": "#4e6b8a"
+        },
+        {
+          "id": 6,
+          "name": "Boots",
+          "hex": "#7d4b34"
+        }
+      ],
+      "seedPoints0": [
+        {
+          "x": 447,
+          "y": 200,
+          "label": 3
+        },
+        {
+          "x": 338,
+          "y": 178,
+          "label": 3
+        },
+        {
+          "x": 351,
+          "y": 315,
+          "label": 3
+        },
+        {
+          "x": 436,
+          "y": 367,
+          "label": 5
+        },
+        {
+          "x": 338,
+          "y": 402,
+          "label": 6
+        },
+        {
+          "x": 470,
+          "y": 404,
+          "label": 6
+        },
+        {
+          "x": 369,
+          "y": 365,
+          "label": 5
+        },
+        {
+          "x": 374,
+          "y": 210,
+          "label": 4
+        },
+        {
+          "x": 421,
+          "y": 311,
+          "label": 3
+        },
+        {
+          "x": 196,
+          "y": 122,
+          "label": 1
+        },
+        {
+          "x": 588,
+          "y": 124,
+          "label": 1
+        },
+        {
+          "x": 442,
+          "y": 280,
+          "label": 4
+        },
+        {
+          "x": 393,
+          "y": 311,
+          "label": 4
+        },
+        {
+          "x": 400,
+          "y": 141,
+          "label": 1
+        },
+        {
+          "x": 462,
+          "y": 341,
+          "label": 4
+        },
+        {
+          "x": 422,
+          "y": 124,
+          "label": 1
+        },
+        {
+          "x": 353,
+          "y": 133,
+          "label": 2
+        },
+        {
+          "x": 213,
+          "y": 103,
+          "label": 1
+        },
+        {
+          "x": 446,
+          "y": 339,
+          "label": 4
+        },
+        {
+          "x": 614,
+          "y": 109,
+          "label": 1
+        },
+        {
+          "x": 390,
+          "y": 160,
+          "label": 2
+        },
+        {
+          "x": 394,
+          "y": 116,
+          "label": 2
+        },
+        {
+          "x": 388,
+          "y": 125,
+          "label": 2
+        },
+        {
+          "x": 420,
+          "y": 133,
+          "label": 1
+        },
+        {
+          "x": 413,
+          "y": 150,
+          "label": 1
+        },
+        {
+          "x": 591,
+          "y": 99,
+          "label": 1
+        },
+        {
+          "x": 430,
+          "y": 122,
+          "label": 2
+        },
+        {
+          "x": 401,
+          "y": 150,
+          "label": 2
+        },
+        {
+          "x": 571,
+          "y": 158,
+          "label": 3
+        }
+      ]
+    },
+    {
+      "id": "bull",
+      "title": "Steppe Bull",
+      "width": 768,
+      "height": 480,
+      "frames": 12,
+      "fps": 10,
+      "defaultGapPx": 8,
+      "sheet": "demos/bull_sheet.png",
+      "creditShort": "Ochy-Bala \u00b7 CC-BY 4.0",
+      "credit": "Ochy-Bala \u2014 Episode 1 by Anastasia Maizhegisheva / Morevna Project (CC-BY 4.0)",
+      "license": "CC-BY 4.0",
+      "licenseUrl": "https://creativecommons.org/licenses/by/4.0/",
+      "sourceUrl": "https://gitlab.com/OpenSourceAnimation/ochy-bala-ep01",
+      "sourceScene": "project/scenes/016-2/extras/E.*.tif",
+      "palette": [
+        {
+          "id": 1,
+          "name": "Hide",
+          "hex": "#c84933"
+        },
+        {
+          "id": 2,
+          "name": "Shadow",
+          "hex": "#9e3326"
+        },
+        {
+          "id": 3,
+          "name": "Horn",
+          "hex": "#f2a43c"
+        },
+        {
+          "id": 4,
+          "name": "Stripe",
+          "hex": "#f7cf78"
+        },
+        {
+          "id": 5,
+          "name": "Hoof",
+          "hex": "#3d3340"
+        }
+      ],
+      "seedPoints0": [
+        {
+          "x": 429,
+          "y": 133,
+          "label": 1
+        },
+        {
+          "x": 193,
+          "y": 267,
+          "label": 2
+        },
+        {
+          "x": 280,
+          "y": 82,
+          "label": 4
+        },
+        {
+          "x": 596,
+          "y": 299,
+          "label": 2
+        },
+        {
+          "x": 266,
+          "y": 343,
+          "label": 2
+        },
+        {
+          "x": 367,
+          "y": 409,
+          "label": 5
+        },
+        {
+          "x": 69,
+          "y": 212,
+          "label": 3
+        },
+        {
+          "x": 212,
+          "y": 181,
+          "label": 3
+        },
+        {
+          "x": 43,
+          "y": 194,
+          "label": 3
+        },
+        {
+          "x": 216,
+          "y": 70,
+          "label": 3
+        },
+        {
+          "x": 220,
+          "y": 193,
+          "label": 3
+        },
+        {
+          "x": 690,
+          "y": 385,
+          "label": 5
+        },
+        {
+          "x": 256,
+          "y": 314,
+          "label": 1
+        },
+        {
+          "x": 237,
+          "y": 73,
+          "label": 4
+        },
+        {
+          "x": 579,
+          "y": 372,
+          "label": 5
+        },
+        {
+          "x": 277,
+          "y": 134,
+          "label": 4
+        },
+        {
+          "x": 250,
+          "y": 391,
+          "label": 5
+        },
+        {
+          "x": 267,
+          "y": 151,
+          "label": 4
+        },
+        {
+          "x": 254,
+          "y": 80,
+          "label": 3
+        },
+        {
+          "x": 705,
+          "y": 273,
+          "label": 1
+        },
+        {
+          "x": 247,
+          "y": 172,
+          "label": 3
+        },
+        {
+          "x": 233,
+          "y": 184,
+          "label": 4
+        },
+        {
+          "x": 224,
+          "y": 218,
+          "label": 4
+        },
+        {
+          "x": 274,
+          "y": 124,
+          "label": 3
+        },
+        {
+          "x": 256,
+          "y": 165,
+          "label": 3
+        },
+        {
+          "x": 209,
+          "y": 216,
+          "label": 3
+        },
+        {
+          "x": 740,
+          "y": 305,
+          "label": 5
+        },
+        {
+          "x": 360,
+          "y": 428,
+          "label": 5
+        },
+        {
+          "x": 313,
+          "y": 56,
+          "label": 4
+        },
+        {
+          "x": 299,
+          "y": 71,
+          "label": 3
+        },
+        {
+          "x": 126,
+          "y": 237,
+          "label": 3
+        },
+        {
+          "x": 322,
+          "y": 366,
+          "label": 1
+        },
+        {
+          "x": 122,
+          "y": 231,
+          "label": 3
+        },
+        {
+          "x": 266,
+          "y": 163,
+          "label": 4
+        },
+        {
+          "x": 143,
+          "y": 298,
+          "label": 2
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,51 @@
+{
+  "name": "cel-fill-core",
+  "version": "0.1.0",
+  "description": "Zero-ML deterministic 2D cel animation flat-color gap-closing and cross-frame region propagation engine",
+  "author": "Lumonopolis",
+  "license": "MIT",
+  "homepage": "https://lumonopolis.github.io/cel-fill/",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Lumonopolis/cel-fill.git",
+    "directory": "packages/cel-fill-core"
+  },
+  "bugs": {
+    "url": "https://github.com/Lumonopolis/cel-fill/issues"
+  },
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./wasm": "./dist/cel_fill_accel.wasm"
+  },
+  "files": [
+    "dist",
+    "src",
+    "LICENSE",
+    "README.md"
+  ],
+  "keywords": [
+    "cel-animation",
+    "flat-coloring",
+    "2d-animation",
+    "krita",
+    "trapped-ball",
+    "region-propagation",
+    "wasm"
+  ],
+  "devDependencies": {
+    "typescript": "^5.7.0"
+  },
+  "scripts": {
+    "build": "tsc && cp src/cel_fill_accel.wasm dist/cel_fill_accel.wasm",
+    "prepack": "npm run build",
+    "typecheck": "tsc --noEmit",
+    "test": "node --experimental-strip-types --test tests/*.test.ts"
+  }
+}

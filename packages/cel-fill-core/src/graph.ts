@@ -1,0 +1,1324 @@
+// Zero-dependency bit-exact TypeScript mirror of python/cel_fill/core.py.
+// Separates one-time analyzeShot() caching from <10ms propagateLabels() artist ripple!
+
+import { getActiveBackend, type PixelBackend } from "./wasm.ts";
+
+export interface RegionInfo {
+  rid: number;
+  area: number;
+  cx: number;
+  cy: number;
+  bbox: [number, number, number, number];
+  perimeter: number;
+  compactness: number;
+  aspect: number;
+  relX: number;
+  relY: number;
+  relArea: number;
+  logArea: number;
+  compId: number;
+  depth: number;
+  parentId: number;
+  neighbors: Map<number, number>;
+}
+
+export interface ObjectInfo {
+  compId: number;
+  regionIds: number[];
+  area: number;
+  cx: number;
+  cy: number;
+  bbox: [number, number, number, number];
+}
+
+export interface FrameAnalysis {
+  width: number;
+  height: number;
+  nRegions: number;
+  regionMap: Int32Array;
+  inkAlpha: Uint8Array;
+  edtSq: Int32Array;
+  fgBbox: [number, number, number, number];
+  fgArea: number;
+  nFgObjects: number;
+  objects: ObjectInfo[];
+  regions: RegionInfo[];
+}
+
+export interface TransitionEdge {
+  src: number;
+  dst: number;
+  score: number;
+  iou: number;
+  recallDst: number;
+  isDisocclusion: boolean;
+}
+
+export interface RelockEntry {
+  otIdx: number;
+  o0Idx: number;
+  rmap: Map<number, number>;
+  qual: number;
+  objCost: number;
+}
+
+export interface ShotGraphCache {
+  width: number;
+  height: number;
+  frames: FrameAnalysis[];
+  fwdEdges: TransitionEdge[][][];
+  bwdEdges: TransitionEdge[][][];
+  fwdIn: Array<Array<Array<[number, number, number]>>>;
+  bwdIn: Array<Array<Array<[number, number, number]>>>;
+  objRelockGeom: RelockEntry[][];
+  maxGapPx: number;
+}
+
+export interface PropagationResult {
+  regionLabels: Int32Array[];
+  regionConf: Float32Array[];
+  frames: FrameAnalysis[];
+  renderFrame(t: number): Int32Array;
+  renderAll(): Int32Array[];
+}
+
+function hungarian(costIn: number[][]): number[] {
+  let n = costIn.length;
+  if (n === 0) return [];
+  let m = costIn[0]!.length;
+  let cost = costIn;
+  let transposed = false;
+  if (n > m) {
+    cost = Array.from({ length: m }, (_, j) =>
+      Array.from({ length: n }, (_, i) => costIn[i]![j]!)
+    );
+    const tmp = n;
+    n = m;
+    m = tmp;
+    transposed = true;
+  }
+
+  const u = new Float64Array(n + 1);
+  const v = new Float64Array(m + 1);
+  const p = new Int32Array(m + 1);
+  const way = new Int32Array(m + 1);
+
+  for (let i = 1; i <= n; i++) {
+    p[0] = i;
+    let j0 = 0;
+    const minv = new Float64Array(m + 1).fill(1e18);
+    const used = new Uint8Array(m + 1);
+    while (true) {
+      used[j0] = 1;
+      const i0 = p[j0]!;
+      let delta = 1e18;
+      let j1 = 0;
+      const rowI0 = cost[i0 - 1]!;
+      for (let j = 1; j <= m; j++) {
+        if (!used[j]) {
+          const cur = rowI0[j - 1]! - u[i0]! - v[j]!;
+          if (cur < minv[j]!) {
+            minv[j] = cur;
+            way[j] = j0;
+          }
+          if (minv[j]! < delta) {
+            delta = minv[j]!;
+            j1 = j;
+          }
+        }
+      }
+      for (let j = 0; j <= m; j++) {
+        if (used[j]) {
+          u[p[j]!]! += delta;
+          v[j]! -= delta;
+        } else {
+          minv[j]! -= delta;
+        }
+      }
+      j0 = j1;
+      if (p[j0] === 0) break;
+    }
+    while (true) {
+      const j1 = way[j0]!;
+      p[j0] = p[j1]!;
+      j0 = j1;
+      if (j0 === 0) break;
+    }
+  }
+
+  if (!transposed) {
+    const ans = new Array<number>(n).fill(-1);
+    for (let j = 1; j <= m; j++) {
+      if (p[j]! > 0) ans[p[j]! - 1] = j - 1;
+    }
+    return ans;
+  } else {
+    const ans = new Array<number>(m).fill(-1);
+    for (let j = 1; j <= m; j++) {
+      if (p[j]! > 0) ans[j - 1] = p[j]! - 1;
+    }
+    return ans;
+  }
+}
+
+function computeDominatorTree(
+  nRegions: number,
+  neighborsList: number[][]
+): { idom: Int32Array; depth: Int32Array } {
+  if (nRegions <= 1) {
+    return { idom: new Int32Array([-1]), depth: new Int32Array([0]) };
+  }
+  const order: number[] = [0];
+  const visited = new Uint8Array(nRegions);
+  visited[0] = 1;
+  let head = 0;
+  while (head < order.length) {
+    const u = order[head++]!;
+    for (const v of neighborsList[u]!) {
+      if (!visited[v]) {
+        visited[v] = 1;
+        order.push(v);
+      }
+    }
+  }
+
+  const rank = new Int32Array(nRegions).fill(-1);
+  for (let idx = 0; idx < order.length; idx++) rank[order[idx]!] = idx;
+  const idom = new Int32Array(nRegions).fill(-1);
+  idom[0] = 0;
+
+  const intersect = (b1: number, b2: number): number => {
+    let f1 = b1;
+    let f2 = b2;
+    while (f1 !== f2) {
+      while (rank[f1]! > rank[f2]!) f1 = idom[f1]!;
+      while (rank[f2]! > rank[f1]!) f2 = idom[f2]!;
+    }
+    return f1;
+  };
+
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (let idx = 1; idx < order.length; idx++) {
+      const b = order[idx]!;
+      let newIdom = -1;
+      for (const p of neighborsList[b]!) {
+        if (rank[p]! >= 0 && idom[p]! !== -1) {
+          newIdom = newIdom === -1 ? p : intersect(p, newIdom);
+        }
+      }
+      if (newIdom !== -1 && idom[b] !== newIdom) {
+        idom[b] = newIdom;
+        changed = true;
+      }
+    }
+  }
+
+  const depth = new Int32Array(nRegions);
+  for (let idx = 1; idx < order.length; idx++) {
+    const b = order[idx]!;
+    const p = idom[b]!;
+    depth[b] = p >= 0 ? depth[p]! + 1 : 1;
+  }
+  for (let r = 1; r < nRegions; r++) {
+    if (idom[r] === -1) {
+      idom[r] = 0;
+      depth[r] = 1;
+    }
+  }
+  idom[0] = -1;
+  return { idom, depth };
+}
+
+function fgConnectedObjects(
+  nRegions: number,
+  adjLists: number[][]
+): { comp: Int32Array; nComps: number } {
+  const comp = new Int32Array(nRegions);
+  let cid = 0;
+  for (let r = 1; r < nRegions; r++) {
+    if (comp[r] !== 0) continue;
+    cid++;
+    const stack: number[] = [r];
+    comp[r] = cid;
+    while (stack.length > 0) {
+      const u = stack.pop()!;
+      for (const v of adjLists[u]!) {
+        if (v > 0 && comp[v] === 0) {
+          comp[v] = cid;
+          stack.push(v);
+        }
+      }
+    }
+  }
+  return { comp, nComps: cid };
+}
+
+export interface AnalyzeOptions {
+  maxGapPx?: number;
+  inkThreshold?: number;
+  denoiseMode?: number;
+  sliverMaxArea?: number;
+  backend?: "auto" | "wasm" | "ts";
+}
+
+export function analyzeFrame(
+  lineGray: Uint8Array,
+  width: number,
+  height: number,
+  opts: AnalyzeOptions = {}
+): FrameAnalysis {
+  const maxGapPx = opts.maxGapPx ?? 8;
+  const inkThreshold = opts.inkThreshold ?? 96;
+  const denoiseMode = opts.denoiseMode ?? 1;
+  const sliverMaxArea = opts.sliverMaxArea ?? 24;
+  const backend = getActiveBackend(opts.backend ?? "auto");
+
+  const { inkAlpha, isInk } = backend.extractInk(lineGray, width, height, inkThreshold, denoiseMode);
+  const { regionMap, edtSqOut, nRegions } = backend.segmentFrame(
+    isInk,
+    inkAlpha,
+    width,
+    height,
+    maxGapPx,
+    sliverMaxArea
+  );
+  const { area, sumX, sumY, bbox, perim, ragCounts } = backend.regionStatsAndRag(
+    regionMap,
+    width,
+    height,
+    nRegions
+  );
+
+  const adjLists: number[][] = Array.from({ length: nRegions }, () => []);
+  const nbMaps: Array<Map<number, number>> = Array.from({ length: nRegions }, () => new Map());
+  for (let r = 0; r < nRegions; r++) {
+    let tot = 0;
+    const base = r * nRegions;
+    for (let j = 0; j < nRegions; j++) {
+      const c = ragCounts[base + j]!;
+      if (c > 0) {
+        adjLists[r]!.push(j);
+        tot += c;
+      }
+    }
+    if (tot > 0) {
+      for (const j of adjLists[r]!) {
+        nbMaps[r]!.set(j, ragCounts[base + j]! / tot);
+      }
+    }
+  }
+
+  const { idom, depth } = computeDominatorTree(nRegions, adjLists);
+  const { comp: compIds, nComps } = fgConnectedObjects(nRegions, adjLists);
+
+  const compBbox: Array<[number, number, number, number]> = Array.from(
+    { length: nComps + 1 },
+    () => [width, height, 0, 0]
+  );
+  const compArea = new Float64Array(nComps + 1);
+  const compSx = new Float64Array(nComps + 1);
+  const compSy = new Float64Array(nComps + 1);
+  const compRids: number[][] = Array.from({ length: nComps + 1 }, () => []);
+
+  for (let r = 1; r < nRegions; r++) {
+    const c = compIds[r]!;
+    compRids[c]!.push(r);
+    compArea[c]! += area[r]!;
+    compSx[c]! += sumX[r]!;
+    compSy[c]! += sumY[r]!;
+    const cb = compBbox[c]!;
+    const x0 = bbox[r * 4 + 0]!;
+    const y0 = bbox[r * 4 + 1]!;
+    const x1 = bbox[r * 4 + 2]!;
+    const y1 = bbox[r * 4 + 3]!;
+    if (x0 < cb[0]) cb[0] = x0;
+    if (y0 < cb[1]) cb[1] = y0;
+    if (x1 > cb[2]) cb[2] = x1;
+    if (y1 > cb[3]) cb[3] = y1;
+  }
+
+  const objects: ObjectInfo[] = [];
+  for (let c = 1; c <= nComps; c++) {
+    const ca = compArea[c]!;
+    if (ca <= 0) continue;
+    const cb = compBbox[c]!;
+    objects.push({
+      compId: c,
+      regionIds: compRids[c]!,
+      area: ca,
+      cx: compSx[c]! / ca,
+      cy: compSy[c]! / ca,
+      bbox: [cb[0], cb[1], cb[2], cb[3]],
+    });
+  }
+
+  let fgX0 = 0;
+  let fgY0 = 0;
+  let fgX1 = width;
+  let fgY1 = height;
+  let fgArea = 1;
+  if (nRegions > 1) {
+    fgX0 = width;
+    fgY0 = height;
+    fgX1 = 0;
+    fgY1 = 0;
+    fgArea = 0;
+    for (let r = 1; r < nRegions; r++) {
+      fgArea += area[r]!;
+      if (bbox[r * 4 + 0]! < fgX0) fgX0 = bbox[r * 4 + 0]!;
+      if (bbox[r * 4 + 1]! < fgY0) fgY0 = bbox[r * 4 + 1]!;
+      if (bbox[r * 4 + 2]! > fgX1) fgX1 = bbox[r * 4 + 2]!;
+      if (bbox[r * 4 + 3]! > fgY1) fgY1 = bbox[r * 4 + 3]!;
+    }
+  }
+
+  let majorObjs = 0;
+  for (let c = 1; c <= nComps; c++) {
+    if (compArea[c]! > 0.05 * fgArea) majorObjs++;
+  }
+  const canvasArea = width * height;
+
+  const regions: RegionInfo[] = [];
+  for (let r = 0; r < nRegions; r++) {
+    const a = area[r]!;
+    const cx = a > 0 ? sumX[r]! / a : 0.0;
+    const cy = a > 0 ? sumY[r]! / a : 0.0;
+    const x0 = bbox[r * 4 + 0]!;
+    const y0 = bbox[r * 4 + 1]!;
+    const x1 = bbox[r * 4 + 2]!;
+    const y1 = bbox[r * 4 + 3]!;
+    const bw = Math.max(1.0, x1 - x0 + 1);
+    const bh = Math.max(1.0, y1 - y0 + 1);
+    const p = Math.max(1, perim[r]!);
+    const comp = Math.min(1.0, (4.0 * Math.PI * a) / (p * p));
+    const aspect = Math.log(bw / bh);
+    const c = compIds[r]!;
+    let relX = 0.5;
+    let relY = 0.5;
+    let relArea = 1.0;
+    if (r > 0 && compArea[c]! > 0.0) {
+      const cb = compBbox[c]!;
+      relX = (cx - cb[0]) / Math.max(1.0, cb[2] - cb[0]);
+      relY = (cy - cb[1]) / Math.max(1.0, cb[3] - cb[1]);
+      relArea = a / compArea[c]!;
+    }
+    const logArea = Math.log(Math.max(1e-6, a / canvasArea));
+    regions.push({
+      rid: r,
+      area: a,
+      cx,
+      cy,
+      bbox: [x0, y0, x1, y1],
+      perimeter: p,
+      compactness: comp,
+      aspect,
+      relX,
+      relY,
+      relArea,
+      logArea,
+      compId: c,
+      depth: depth[r]!,
+      parentId: idom[r]!,
+      neighbors: nbMaps[r]!,
+    });
+  }
+
+  return {
+    width,
+    height,
+    nRegions,
+    regionMap,
+    inkAlpha,
+    edtSq: edtSqOut,
+    fgBbox: [fgX0, fgY0, fgX1, fgY1],
+    fgArea,
+    nFgObjects: Math.max(1, majorObjs),
+    objects,
+    regions,
+  };
+}
+
+function buildPairTransitions(
+  fa: FrameAnalysis,
+  fb: FrameAnalysis,
+  flowX: Float32Array,
+  flowY: Float32Array,
+  backend: PixelBackend
+): TransitionEdge[][] {
+  const na = fa.nRegions;
+  const nb = fb.nRegions;
+  const overlap = backend.warpedOverlap(
+    fa.regionMap,
+    fb.regionMap,
+    flowX,
+    flowY,
+    fa.width,
+    fa.height,
+    na,
+    nb
+  );
+
+  const intactMain = new Map<number, number>();
+  for (let r = 1; r < na; r++) {
+    const raS = Math.max(1.0, fa.regions[r]!.area * 0.25);
+    let bestS = -1;
+    let bestIou = 0.0;
+    const base = r * nb;
+    for (let s = 1; s < nb; s++) {
+      const ov = overlap[base + s]!;
+      if (ov === 0) continue;
+      const rbS = Math.max(1.0, fb.regions[s]!.area * 0.25);
+      const iou = ov / Math.max(1.0, raS + rbS - ov);
+      if (iou > bestIou) {
+        bestIou = iou;
+        bestS = s;
+      }
+    }
+    if (bestS > 0 && bestIou >= 0.45 && fb.regions[bestS]!.area >= 0.78 * fa.regions[r]!.area) {
+      intactMain.set(r, bestS);
+    }
+  }
+
+  const rowSums = new Int32Array(na);
+  const colSums = new Int32Array(nb);
+  for (let r = 0; r < na; r++) {
+    let rs = 0;
+    const base = r * nb;
+    for (let s = 0; s < nb; s++) {
+      const ov = overlap[base + s]!;
+      rs += ov;
+      colSums[s]! += ov;
+    }
+    rowSums[r] = rs > 0 ? rs : 1;
+  }
+  for (let s = 0; s < nb; s++) {
+    if (colSums[s]! <= 0) colSums[s] = 1;
+  }
+
+  const diag = Math.hypot(fa.width, fa.height);
+  const edgesOut: TransitionEdge[][] = Array.from({ length: na }, () => []);
+
+  for (let r = 1; r < na; r++) {
+    const ra = fa.regions[r]!;
+    const raS = Math.max(1.0, ra.area * 0.25);
+    const nz = new Set<number>();
+    let maxOv = 0;
+    const base = r * nb;
+    for (let s = 1; s < nb; s++) {
+      const ov = overlap[base + s]!;
+      if (ov > 0) {
+        nz.add(s);
+        if (ov > maxOv) maxOv = ov;
+      }
+    }
+    if (maxOv < 0.2 * raS) {
+      for (let s = 1; s < nb; s++) {
+        const rb = fb.regions[s]!;
+        if (
+          Math.abs(ra.depth - rb.depth) <= 1 &&
+          Math.hypot(ra.relX - rb.relX, ra.relY - rb.relY) < 0.18
+        ) {
+          nz.add(s);
+        }
+      }
+    }
+
+    const rMain = intactMain.get(r) ?? -1;
+    const cand: TransitionEdge[] = [];
+    const nzSorted = Array.from(nz).sort((a, b) => a - b);
+    for (const s of nzSorted) {
+      const rb = fb.regions[s]!;
+      const ov = overlap[base + s]!;
+      const rbS = Math.max(1.0, rb.area * 0.25);
+      const iou = ov / Math.max(1.0, raS + rbS - ov);
+      const recallSrc = ov / rowSums[r]!;
+      const recallDst = ov / Math.max(1.0, Math.min(rbS, colSums[s]!));
+
+      const areaRatio = rb.area / Math.max(1.0, ra.area);
+      const areaSim = Math.exp(-Math.abs(Math.log(Math.max(1e-4, areaRatio))) / 0.8);
+      const compSim = Math.exp(-Math.abs(ra.compactness - rb.compactness) / 0.28);
+      const aspSim = Math.exp(-Math.abs(ra.aspect - rb.aspect) / 0.8);
+      const relDist = Math.hypot(ra.relX - rb.relX, ra.relY - rb.relY);
+      const relSim = Math.exp(-relDist / 0.15);
+      const depthSim =
+        ra.depth === rb.depth ? 1.0 : Math.abs(ra.depth - rb.depth) === 1 ? 0.7 : 0.35;
+
+      const isDisocc = rMain > 0 && s !== rMain;
+      let splitBonus = 0.0;
+      if (!isDisocc) {
+        if (
+          recallDst > 0.58 &&
+          ov >= 8.0 &&
+          Math.abs(ra.depth - rb.depth) <= 1 &&
+          areaRatio >= 0.08
+        ) {
+          splitBonus = 0.58 * recallDst;
+        }
+        if (recallSrc > 0.62 && ov >= 8.0 && areaRatio > 1.15 && ra.depth === rb.depth) {
+          splitBonus = Math.max(splitBonus, 0.52 * recallSrc);
+        }
+      }
+
+      const geomSim = 0.42 * relSim + 0.28 * areaSim + 0.15 * compSim + 0.15 * aspSim;
+      const flowTerm = Math.max(iou, splitBonus);
+      let score =
+        (0.72 * flowTerm + 0.28 * geomSim * (0.35 + 0.65 * Math.min(1.0, flowTerm * 2.5))) *
+        depthSim;
+      if (isDisocc) score *= 0.08;
+
+      if (ov === 0) {
+        const absD = Math.hypot(ra.cx - rb.cx, ra.cy - rb.cy) / Math.max(1.0, diag);
+        score =
+          0.34 *
+          relSim *
+          areaSim *
+          (0.5 + 0.5 * compSim) *
+          depthSim *
+          Math.exp(-absD / 0.2);
+        if (isDisocc) score *= 0.08;
+      }
+
+      if (score >= 0.05) {
+        cand.push({ src: r, dst: s, score, iou, recallDst, isDisocclusion: isDisocc });
+      }
+    }
+    cand.sort((a, b) => b.score - a.score);
+    edgesOut[r] = cand.slice(0, 6);
+  }
+  return edgesOut;
+}
+
+function precomputeObjectRelockGeom(
+  frames: FrameAnalysis[],
+  width: number,
+  height: number
+): RelockEntry[][] {
+  const T = frames.length;
+  const diag = Math.hypot(width, height);
+  const fr0 = frames[0]!;
+  const kf0Objs = fr0.objects.filter((o) => o.area >= 0.04 * fr0.fgArea && o.regionIds.length >= 1);
+  const kf0Multi: Array<[number, ObjectInfo]> = [];
+  for (let idx = 0; idx < fr0.objects.length; idx++) {
+    const o = fr0.objects[idx]!;
+    if (o.area >= 0.04 * fr0.fgArea && o.regionIds.length >= 3) kf0Multi.push([idx, o]);
+  }
+  const out: RelockEntry[][] = Array.from({ length: T }, () => []);
+  if (kf0Multi.length === 0) return out;
+
+  const obj0Vel = new Map<number, [number, number]>();
+  const obj0Last = new Map<number, [number, number, number]>();
+  for (const o of kf0Objs) {
+    obj0Vel.set(o.compId, [0, 0]);
+    obj0Last.set(o.compId, [0, o.cx, o.cy]);
+  }
+
+  for (let t = 1; t < Math.min(6, T); t++) {
+    const ft = frames[t]!;
+    if (ft.objects.length < kf0Objs.length) break;
+    for (const o0 of kf0Objs) {
+      const [lt, lcx, lcy] = obj0Last.get(o0.compId)!;
+      let bestOt: ObjectInfo | null = null;
+      let bestD = 1e9;
+      for (const ot of ft.objects) {
+        if (Math.abs(Math.log(Math.max(1.0, ot.area) / Math.max(1.0, o0.area))) > 0.55) continue;
+        const d = Math.hypot(ot.cx - lcx, ot.cy - lcy);
+        if (d < bestD && d < 0.25 * diag) {
+          bestD = d;
+          bestOt = ot;
+        }
+      }
+      if (bestOt !== null) {
+        const dt = Math.max(1, t - lt);
+        const vx = (bestOt.cx - lcx) / dt;
+        const vy = (bestOt.cy - lcy) / dt;
+        if (lt === 0) {
+          obj0Vel.set(o0.compId, [vx, vy]);
+        } else {
+          const [pvx, pvy] = obj0Vel.get(o0.compId)!;
+          obj0Vel.set(o0.compId, [0.5 * vx + 0.5 * pvx, 0.5 * vy + 0.5 * pvy]);
+        }
+        obj0Last.set(o0.compId, [t, bestOt.cx, bestOt.cy]);
+      }
+    }
+  }
+
+  for (let t = 1; t < T; t++) {
+    const ft = frames[t]!;
+    const candObjs: Array<[number, ObjectInfo]> = [];
+    for (let idx = 0; idx < ft.objects.length; idx++) {
+      const o = ft.objects[idx]!;
+      if (o.area >= 0.04 * ft.fgArea && o.regionIds.length >= 3) candObjs.push([idx, o]);
+    }
+    if (candObjs.length === 0) continue;
+
+    const objCost: number[][] = Array.from({ length: candObjs.length }, () =>
+      new Array<number>(kf0Multi.length).fill(0)
+    );
+    const objMaps = new Map<string, [Map<number, number>, number]>();
+
+    for (let i = 0; i < candObjs.length; i++) {
+      const ot = candObjs[i]![1];
+      for (let j = 0; j < kf0Multi.length; j++) {
+        const o0 = kf0Multi[j]![1];
+        const cntRatio = ot.regionIds.length / Math.max(1.0, o0.regionIds.length);
+        const areaDiff = Math.abs(Math.log(Math.max(1.0, ot.area) / Math.max(1.0, o0.area)));
+        if (cntRatio < 0.55 || cntRatio > 1.75 || areaDiff > 1.15) {
+          objCost[i]![j] = 10.0;
+          continue;
+        }
+        const [vx0, vy0] = obj0Vel.get(o0.compId)!;
+        const predX = o0.cx + vx0 * t;
+        const predY = o0.cy + vy0 * t;
+        const dBall = Math.hypot(ot.cx - predX, ot.cy - predY) / diag;
+
+        const r0s = o0.regionIds;
+        const rts = ot.regionIds;
+        const cost: number[][] = Array.from({ length: rts.length }, () =>
+          new Array<number>(r0s.length).fill(0)
+        );
+        for (let riI = 0; riI < rts.length; riI++) {
+          const a = ft.regions[rts[riI]!]!;
+          const logRa = Math.log(Math.max(1e-5, a.relArea));
+          for (let rjJ = 0; rjJ < r0s.length; rjJ++) {
+            const b = fr0.regions[r0s[rjJ]!]!;
+            const logRb = Math.log(Math.max(1e-5, b.relArea));
+            const dPos = Math.hypot(a.relX - b.relX, a.relY - b.relY);
+            const dArea = Math.abs(logRa - logRb);
+            const dComp = Math.abs(a.compactness - b.compactness);
+            const dAsp = Math.abs(a.aspect - b.aspect);
+            const dDep = a.depth === b.depth ? 0.0 : Math.abs(a.depth - b.depth) === 1 ? 0.55 : 1.6;
+            cost[riI]![rjJ] = 2.6 * dPos + 0.7 * dArea + 0.9 * dComp + 0.35 * dAsp + dDep;
+          }
+        }
+
+        const assign = hungarian(cost);
+        const initR0 = new Map<number, number>();
+        for (let riI = 0; riI < assign.length; riI++) {
+          const rjJ = assign[riI]!;
+          if (rjJ >= 0 && cost[riI]![rjJ]! < 1.35) initR0.set(rts[riI]!, r0s[rjJ]!);
+        }
+
+        const cost2: number[][] = Array.from({ length: rts.length }, () =>
+          new Array<number>(r0s.length).fill(0)
+        );
+        for (let riI = 0; riI < rts.length; riI++) {
+          const a = ft.regions[rts[riI]!]!;
+          const nbMapped = new Map<number, number>();
+          for (const [nb, frac] of a.neighbors) {
+            const m0 = nb === 0 ? 0 : (initR0.get(nb) ?? -1);
+            if (m0 >= 0) nbMapped.set(m0, (nbMapped.get(m0) ?? 0) + frac);
+          }
+          const pM0 = a.parentId <= 0 ? 0 : (initR0.get(a.parentId) ?? -1);
+          for (let rjJ = 0; rjJ < r0s.length; rjJ++) {
+            const b = fr0.regions[r0s[rjJ]!]!;
+            const p0 = b.parentId <= 0 ? 0 : b.parentId;
+            const parentPen = pM0 < 0 || pM0 === p0 ? 0.0 : 0.7;
+            let inter = 0.0;
+            for (const [kR0, fv] of nbMapped) {
+              const ev = b.neighbors.get(kR0) ?? 0.0;
+              if (ev > 0) inter += fv < ev ? fv : ev;
+            }
+            cost2[riI]![rjJ] = cost[riI]![rjJ]! + 0.85 * (1.0 - inter) + parentPen;
+          }
+        }
+
+        const assign2 = hungarian(cost2);
+        const rmap = new Map<number, number>();
+        let qualSum = 0.0;
+        for (let riI = 0; riI < assign2.length; riI++) {
+          const rjJ = assign2[riI]!;
+          if (rjJ >= 0 && cost[riI]![rjJ]! < 1.55) {
+            rmap.set(rts[riI]!, r0s[rjJ]!);
+            qualSum += Math.exp(-cost[riI]![rjJ]! * 0.75);
+          } else {
+            let bestJ = 0;
+            let bestV = cost2[riI]![0]!;
+            for (let jj = 1; jj < r0s.length; jj++) {
+              if (cost2[riI]![jj]! < bestV) {
+                bestV = cost2[riI]![jj]!;
+                bestJ = jj;
+              }
+            }
+            if (cost[riI]![bestJ]! < 1.65) {
+              rmap.set(rts[riI]!, r0s[bestJ]!);
+              qualSum += Math.exp(-cost[riI]![bestJ]! * 0.75) * 0.8;
+            }
+          }
+        }
+        const qual = qualSum / Math.max(1, rts.length);
+        objMaps.set(`${i},${j}`, [rmap, qual]);
+        const multiCharW = kf0Multi.length >= 2 ? 2.6 : 0.35;
+        const areaW = kf0Multi.length >= 2 ? 1.4 : 0.3;
+        objCost[i]![j] =
+          (1.0 - qual) * 2.5 +
+          multiCharW * dBall +
+          areaW * areaDiff +
+          0.35 * Math.abs(Math.log(cntRatio));
+      }
+    }
+
+    const oAssign = hungarian(objCost);
+    for (let i = 0; i < oAssign.length; i++) {
+      const j = oAssign[i]!;
+      if (j < 0) continue;
+      const entry = objMaps.get(`${i},${j}`);
+      if (!entry) continue;
+      const [rmap, qual] = entry;
+      if (qual >= 0.55 && objCost[i]![j]! <= 2.3) {
+        out[t]!.push({
+          otIdx: candObjs[i]![0],
+          o0Idx: kf0Multi[j]![0],
+          rmap,
+          qual,
+          objCost: objCost[i]![j]!,
+        });
+      }
+    }
+  }
+  return out;
+}
+
+export function analyzeShot(
+  lineGrays: Uint8Array[],
+  width: number,
+  height: number,
+  opts: AnalyzeOptions = {}
+): ShotGraphCache {
+  const maxGapPx = opts.maxGapPx ?? 8;
+  const backend = getActiveBackend(opts.backend ?? "auto");
+  const frames = lineGrays.map((g) => analyzeFrame(g, width, height, opts));
+  const T = frames.length;
+  const fwdEdges: TransitionEdge[][][] = Array.from({ length: T }, () => []);
+  const bwdEdges: TransitionEdge[][][] = Array.from({ length: T }, () => []);
+
+  for (let t = 0; t < T - 1; t++) {
+    const fa = frames[t]!;
+    const fb = frames[t + 1]!;
+    let initDx4 = 0;
+    let initDy4 = 0;
+    if (fa.nFgObjects === 1 && fb.nFgObjects === 1) {
+      const cax = 0.5 * (fa.fgBbox[0] + fa.fgBbox[2]);
+      const cay = 0.5 * (fa.fgBbox[1] + fa.fgBbox[3]);
+      const cbx = 0.5 * (fb.fgBbox[0] + fb.fgBbox[2]);
+      const cby = 0.5 * (fb.fgBbox[1] + fb.fgBbox[3]);
+      initDx4 = Math.floor((cbx - cax) * 0.25 + 0.5);
+      initDy4 = Math.floor((cby - cay) * 0.25 + 0.5);
+    }
+
+    const fwdFlow = backend.computeCoarseFlow(fa.edtSq, fb.edtSq, width, height, initDx4, initDy4);
+    fwdEdges[t] = buildPairTransitions(fa, fb, fwdFlow.flowX, fwdFlow.flowY, backend);
+
+    const bwdFlow = backend.computeCoarseFlow(fb.edtSq, fa.edtSq, width, height, -initDx4, -initDy4);
+    bwdEdges[t + 1] = buildPairTransitions(fb, fa, bwdFlow.flowX, bwdFlow.flowY, backend);
+  }
+
+  const fwdIn: Array<Array<Array<[number, number, number]>>> = frames.map((f) =>
+    Array.from({ length: f.nRegions }, () => [])
+  );
+  const bwdIn: Array<Array<Array<[number, number, number]>>> = frames.map((f) =>
+    Array.from({ length: f.nRegions }, () => [])
+  );
+
+  for (let t = 0; t < T - 1; t++) {
+    const fwdW = new Map<string, number>();
+    const bwdW = new Map<string, number>();
+    const fwdIou = new Map<string, number>();
+    const bwdIou = new Map<string, number>();
+    const fe = fwdEdges[t]!;
+    for (let r = 0; r < fe.length; r++) {
+      for (const e of fe[r]!) {
+        const k = `${r},${e.dst}`;
+        const covS = Math.min(1.0, Math.max(e.iou, e.recallDst) / 0.15);
+        fwdW.set(k, (fwdW.get(k) ?? 0) + 0.55 * e.score * covS);
+        bwdW.set(k, (bwdW.get(k) ?? 0) + 0.55 * e.score);
+        const curIou = Math.max(e.iou, e.isDisocclusion ? 0.0 : 0.65 * e.recallDst);
+        fwdIou.set(k, Math.max(fwdIou.get(k) ?? 0, curIou * covS));
+        bwdIou.set(k, Math.max(bwdIou.get(k) ?? 0, curIou));
+      }
+    }
+    const be = bwdEdges[t + 1]!;
+    for (let s = 0; s < be.length; s++) {
+      for (const e of be[s]!) {
+        const k = `${e.dst},${s}`;
+        const covR = Math.min(1.0, Math.max(e.iou, e.recallDst) / 0.15);
+        fwdW.set(k, (fwdW.get(k) ?? 0) + 0.55 * e.score);
+        bwdW.set(k, (bwdW.get(k) ?? 0) + 0.55 * e.score * covR);
+        const curIou = Math.max(e.iou, e.isDisocclusion ? 0.0 : 0.65 * e.recallDst);
+        fwdIou.set(k, Math.max(fwdIou.get(k) ?? 0, curIou));
+        bwdIou.set(k, Math.max(bwdIou.get(k) ?? 0, curIou * covR));
+      }
+    }
+    for (const [k, w] of fwdW) {
+      if (w < 0.02) continue;
+      const sep = k.indexOf(",");
+      const r = parseInt(k.slice(0, sep), 10);
+      const s = parseInt(k.slice(sep + 1), 10);
+      fwdIn[t + 1]![s]!.push([r, w, fwdIou.get(k)!]);
+    }
+    for (const [k, w] of bwdW) {
+      if (w < 0.02) continue;
+      const sep = k.indexOf(",");
+      const r = parseInt(k.slice(0, sep), 10);
+      const s = parseInt(k.slice(sep + 1), 10);
+      bwdIn[t]![r]!.push([s, w, bwdIou.get(k)!]);
+    }
+  }
+
+  const objRelockGeom = precomputeObjectRelockGeom(frames, width, height);
+  return { width, height, frames, fwdEdges, bwdEdges, fwdIn, bwdIn, objRelockGeom, maxGapPx };
+}
+
+function argmaxRow(probs: Float32Array, rowOffset: number, C: number): number {
+  let bestIdx = 0;
+  let bestVal = probs[rowOffset]!;
+  for (let c = 1; c < C; c++) {
+    const v = probs[rowOffset + c]!;
+    if (v > bestVal) {
+      bestVal = v;
+      bestIdx = c;
+    }
+  }
+  return bestIdx;
+}
+
+export function propagateLabels(
+  cache: ShotGraphCache,
+  keyframeEdits: Map<number, Map<number, number>> | Record<number, Record<number, number>>
+): PropagationResult {
+  const T = cache.frames.length;
+  const editsMap = new Map<number, Map<number, number>>();
+  const labelSet = new Set<number>([0]);
+
+  if (keyframeEdits instanceof Map) {
+    for (const [t, m] of keyframeEdits) {
+      const inner = new Map<number, number>();
+      for (const [rid, lbl] of m) {
+        inner.set(rid, lbl);
+        labelSet.add(lbl);
+      }
+      editsMap.set(t, inner);
+    }
+  } else {
+    for (const [tStr, rec] of Object.entries(keyframeEdits)) {
+      const t = Number(tStr);
+      const inner = new Map<number, number>();
+      for (const [rStr, lbl] of Object.entries(rec)) {
+        inner.set(Number(rStr), lbl);
+        labelSet.add(lbl);
+      }
+      editsMap.set(t, inner);
+    }
+  }
+
+  const labelsSorted = Array.from(labelSet).sort((a, b) => a - b);
+  const lblToIdx = new Map<number, number>();
+  labelsSorted.forEach((lbl, idx) => lblToIdx.set(lbl, idx));
+  const C = labelsSorted.length;
+  const bgIdx = lblToIdx.get(0)!;
+
+  const probs: Float32Array[] = cache.frames.map((f) => new Float32Array(f.nRegions * C));
+  const conf: Float32Array[] = cache.frames.map((f) => new Float32Array(f.nRegions));
+  const locked: Uint8Array[] = cache.frames.map((f) => new Uint8Array(f.nRegions));
+
+  for (let t = 0; t < T; t++) {
+    probs[t]![bgIdx] = 1.0;
+    conf[t]![0] = 1.0;
+    locked[t]![0] = 1;
+  }
+
+  const laterClicks: Array<[number, number, number]> = [];
+  for (const [t, edits] of editsMap) {
+    if (t < 0 || t >= T) continue;
+    const nr = cache.frames[t]!.nRegions;
+    for (const [rid, lbl] of edits) {
+      if (rid >= 0 && rid < nr) {
+        const li = lblToIdx.get(lbl)!;
+        const p = probs[t]!;
+        const off = rid * C;
+        for (let c = 0; c < C; c++) p[off + c] = 0.0;
+        p[off + li] = 1.0;
+        conf[t]![rid] = 1.0;
+        locked[t]![rid] = 1;
+        if (t > 0) laterClicks.push([t, rid, li]);
+      }
+    }
+  }
+
+  const acc = new Float32Array(C);
+  const sweepStep = (
+    targetT: number,
+    srcT: number,
+    inEdges: Array<Array<[number, number, number]>>,
+    minEdge: number
+  ): void => {
+    const nr = cache.frames[targetT]!.nRegions;
+    const srcP = probs[srcT]!;
+    const srcC = conf[srcT]!;
+    const dstP = probs[targetT]!;
+    const dstC = conf[targetT]!;
+    const dstLock = locked[targetT]!;
+
+    for (let s = 1; s < nr; s++) {
+      if (dstLock[s]) continue;
+      const elist = inEdges[s]!;
+      if (elist.length === 0) continue;
+      let bestW = 0.0;
+      let bestMi = 0.0;
+      let bestSrcC = 0.0;
+      for (let ei = 0; ei < elist.length; ei++) {
+        const [r, w, mi] = elist[ei]!;
+        const sc = srcC[r]!;
+        if (sc <= 0.05) continue;
+        if (w > bestW) {
+          bestW = w;
+          bestMi = mi;
+          bestSrcC = sc;
+        }
+      }
+      if (bestW < minEdge && bestMi < minEdge) continue;
+      const newC =
+        bestW >= 0.42 || bestMi >= 0.45
+          ? Math.min(0.98, bestSrcC * 0.996)
+          : Math.min(bestSrcC * 0.85, bestSrcC * (0.25 + 1.05 * bestW));
+      if (newC <= dstC[s]! + 0.02) continue;
+      acc.fill(0);
+      const minVoteW = bestW >= 0.45 ? 0.28 * bestW : 0.0;
+      for (let ei = 0; ei < elist.length; ei++) {
+        const [r, w] = elist[ei]!;
+        if (w < minVoteW) continue;
+        const sc = srcC[r]!;
+        if (sc <= 0.05) continue;
+        const wsc = Math.fround(w * w * sc);
+        const roff = r * C;
+        for (let c = 0; c < C; c++) {
+          acc[c] = Math.fround(acc[c]! + Math.fround(wsc * srcP[roff + c]!));
+        }
+      }
+      acc[bgIdx] = Math.fround(acc[bgIdx]! * Math.fround(0.02));
+      let tot = 0.0;
+      for (let c = 0; c < C; c++) tot += acc[c]!;
+      if (tot <= 1e-6) continue;
+      const soff = s * C;
+      for (let c = 0; c < C; c++) dstP[soff + c] = Math.fround(acc[c]! / tot);
+      dstC[s] = Math.fround(newC);
+    }
+  };
+
+  // PHASE 1: Unbroken-lineage forward tracking
+  for (let t = 1; t < T; t++) sweepStep(t, t - 1, cache.fwdIn[t]!, 0.28);
+
+  // PHASE 2: O(N) cached Whole-Object Keyframe-0 Hungarian Re-Lock
+  const fr0 = cache.frames[0]!;
+  const lbl0 = new Int32Array(fr0.nRegions);
+  for (let r = 0; r < fr0.nRegions; r++) lbl0[r] = argmaxRow(probs[0]!, r * C, C);
+
+  const kf0AdjPairs = new Set<number>();
+  for (let r = 1; r < fr0.nRegions; r++) {
+    const la = lbl0[r]!;
+    for (const nb of fr0.regions[r]!.neighbors.keys()) {
+      const lb = lbl0[nb]!;
+      kf0AdjPairs.add((la << 16) | lb);
+      kf0AdjPairs.add((lb << 16) | la);
+    }
+  }
+
+  for (let t = 1; t < T; t++) {
+    const ft = cache.frames[t]!;
+    const rels = cache.objRelockGeom[t]!;
+    if (rels.length === 0) continue;
+    const curL = new Int32Array(ft.nRegions);
+    for (let r = 0; r < ft.nRegions; r++) curL[r] = argmaxRow(probs[t]!, r * C, C);
+    for (const rel of rels) {
+      const ot = ft.objects[rel.otIdx]!;
+      let totA = 0;
+      let lowA = 0;
+      for (const r of ot.regionIds) {
+        const a = ft.regions[r]!.area;
+        totA += a;
+        if (conf[t]![r]! < 0.72) lowA += a;
+      }
+      if (totA < 1) totA = 1;
+
+      let hasIllegalAdj = false;
+      for (const r of ot.regionIds) {
+        if (conf[t]![r]! < 0.5) continue;
+        const lr = curL[r]!;
+        for (const [nb, frac] of ft.regions[r]!.neighbors) {
+          if (nb > 0 && frac >= 0.12 && conf[t]![nb]! >= 0.5) {
+            const ln = curL[nb]!;
+            if (lr !== ln && !kf0AdjPairs.has((lr << 16) | ln)) {
+              hasIllegalAdj = true;
+              break;
+            }
+          }
+        }
+        if (hasIllegalAdj) break;
+      }
+
+      let disagreeA = 0;
+      for (const r of ot.regionIds) {
+        const m0 = rel.rmap.get(r);
+        if (m0 !== undefined && (conf[t]![r]! < 0.5 || curL[r] !== lbl0[m0])) {
+          disagreeA += ft.regions[r]!.area;
+        }
+      }
+
+      const needsObjRelock =
+        lowA > 0.1 * totA ||
+        (hasIllegalAdj && rel.qual >= 0.62) ||
+        (rel.qual >= 0.7 && disagreeA > 0.14 * totA);
+      if (!needsObjRelock) continue;
+
+      const relockAll =
+        lowA > 0.25 * totA || hasIllegalAdj || (rel.qual >= 0.7 && disagreeA > 0.14 * totA);
+      const relockC = Math.fround(Math.min(0.95, 0.78 + 0.2 * rel.qual));
+      for (const r of ot.regionIds) {
+        if (locked[t]![r]) continue;
+        const m0 = rel.rmap.get(r);
+        if (m0 === undefined) continue;
+        if (relockAll || conf[t]![r]! < 0.72) {
+          const li = lbl0[m0]!;
+          if (li !== bgIdx) {
+            const off = r * C;
+            for (let c = 0; c < C; c++) probs[t]![off + c] = 0.0;
+            probs[t]![off + li] = 1.0;
+            conf[t]![r] = relockC;
+            curL[r] = li;
+          }
+        }
+      }
+    }
+  }
+
+  // PHASE 3: Bidirectional sandwich propagation
+  for (let pass = 0; pass < 2; pass++) {
+    for (let t = T - 2; t >= 1; t--) sweepStep(t, t + 1, cache.bwdIn[t]!, 0.28);
+    for (let t = 1; t < T; t++) sweepStep(t, t - 1, cache.fwdIn[t]!, 0.28);
+  }
+
+  // PHASE 3B: Surgical 1-to-1 Track Ripple for Artist Correction Clicks on t > 0
+  const maxByW = (elist: Array<[number, number, number]>): [number, number, number] => {
+    let best = elist[0]!;
+    for (let i = 1; i < elist.length; i++) {
+      if (elist[i]![1] > best[1]) best = elist[i]!;
+    }
+    return best;
+  };
+
+  for (const [ct, crid, cli] of laterClicks) {
+    let curT = ct;
+    let curR = crid;
+    while (curT > 1) {
+      const elist = cache.fwdIn[curT]![curR]!;
+      if (elist.length === 0) break;
+      const [br, bw, bmi] = maxByW(elist);
+      if ((bw < 0.45 && bmi < 0.48) || locked[curT - 1]![br]) break;
+      const outE = cache.bwdIn[curT - 1]![br]!;
+      if (outE.length === 0 || maxByW(outE)[0] !== curR) break;
+      if (argmaxRow(probs[curT - 1]!, br * C, C) === cli) break;
+      const off = br * C;
+      for (let c = 0; c < C; c++) probs[curT - 1]![off + c] = 0.0;
+      probs[curT - 1]![off + cli] = 1.0;
+      conf[curT - 1]![br] = Math.fround(0.99);
+      curT--;
+      curR = br;
+    }
+
+    curT = ct;
+    curR = crid;
+    while (curT < T - 1) {
+      const elist = cache.bwdIn[curT]![curR]!;
+      if (elist.length === 0) break;
+      const [bs, bw, bmi] = maxByW(elist);
+      if ((bw < 0.45 && bmi < 0.48) || locked[curT + 1]![bs]) break;
+      const inE = cache.fwdIn[curT + 1]![bs]!;
+      if (inE.length === 0 || maxByW(inE)[0] !== curR) break;
+      if (argmaxRow(probs[curT + 1]!, bs * C, C) === cli) break;
+      const off = bs * C;
+      for (let c = 0; c < C; c++) probs[curT + 1]![off + c] = 0.0;
+      probs[curT + 1]![off + cli] = 1.0;
+      conf[curT + 1]![bs] = Math.fround(0.99);
+      curT++;
+      curR = bs;
+    }
+  }
+
+  // PHASE 4: Fast Local Fallback for Any Still-Unassigned / Mid-Occlusion Slivers
+  interface InstProto {
+    li: number;
+    dep: number;
+    pLi: number;
+    rx: number;
+    ry: number;
+    logA: number;
+    comp: number;
+    asp: number;
+    nbH: Map<number, number>;
+  }
+  const instProtos: InstProto[] = [];
+  for (let r = 1; r < fr0.nRegions; r++) {
+    const li = lbl0[r]!;
+    if (li === bgIdx) continue;
+    const ri = fr0.regions[r]!;
+    const pLi = ri.parentId >= 0 ? lbl0[ri.parentId]! : bgIdx;
+    const nbH = new Map<number, number>();
+    for (const [nbR, frac] of ri.neighbors) {
+      const nl = lbl0[nbR]!;
+      nbH.set(nl, (nbH.get(nl) ?? 0) + frac);
+    }
+    instProtos.push({
+      li,
+      dep: ri.depth,
+      pLi,
+      rx: ri.relX,
+      ry: ri.relY,
+      logA: ri.logArea,
+      comp: ri.compactness,
+      asp: ri.aspect,
+      nbH,
+    });
+  }
+
+  const bestPerLbl = new Float32Array(C);
+  for (let t = 1; t < T; t++) {
+    const fr = cache.frames[t]!;
+    for (let micro = 0; micro < 2; micro++) {
+      const curL = new Int32Array(fr.nRegions);
+      for (let r = 0; r < fr.nRegions; r++) curL[r] = argmaxRow(probs[t]!, r * C, C);
+      let anyC = false;
+      for (let r = 1; r < fr.nRegions; r++) {
+        if (locked[t]![r] || conf[t]![r]! >= 0.45) continue;
+        const ri = fr.regions[r]!;
+        const pLi = ri.parentId >= 0 && conf[t]![ri.parentId]! >= 0.5 ? curL[ri.parentId]! : -1;
+        const nbH = new Map<number, number>();
+        for (const [nbR, frac] of ri.neighbors) {
+          if (conf[t]![nbR]! >= 0.5) {
+            const nl = curL[nbR]!;
+            nbH.set(nl, (nbH.get(nl) ?? 0) + frac);
+          }
+        }
+
+        bestPerLbl.fill(0);
+        for (const pr of instProtos) {
+          const posS = Math.exp(-Math.hypot(ri.relX - pr.rx, ri.relY - pr.ry) / 0.25);
+          const areaS = Math.exp(-Math.abs(ri.logArea - pr.logA) / 0.95);
+          const shapeS =
+            Math.exp(-Math.abs(ri.compactness - pr.comp) / 0.32) *
+            Math.exp(-Math.abs(ri.aspect - pr.asp) / 0.95);
+          const depthS =
+            ri.depth === pr.dep ? 1.0 : Math.abs(ri.depth - pr.dep) === 1 ? 0.6 : 0.25;
+          const parentS = pLi < 0 || pLi === pr.pLi ? 1.0 : 0.3;
+          let nbSim = 0.45;
+          if (nbH.size > 0 && pr.nbH.size > 0) {
+            let inter = 0.0;
+            for (const [kL, fv] of nbH) {
+              const ev = pr.nbH.get(kL) ?? 0.0;
+              if (ev > 0) inter += fv < ev ? fv : ev;
+            }
+            nbSim = 0.12 + 0.88 * inter;
+          }
+          const sv = Math.fround(
+            (0.44 * nbSim + 0.22 * posS + 0.2 * areaS + 0.14 * shapeS) * depthS * parentS
+          );
+          if (sv > bestPerLbl[pr.li]!) bestPerLbl[pr.li] = sv;
+        }
+
+        bestPerLbl[bgIdx] = 0.0;
+        let maxS = 0.0;
+        for (let c = 0; c < C; c++) {
+          if (bestPerLbl[c]! > maxS) maxS = bestPerLbl[c]!;
+        }
+        if (maxS > 0.05) {
+          let psum = 0.0;
+          const off = r * C;
+          for (let c = 0; c < C; c++) {
+            const v = bestPerLbl[c]!;
+            const cube = Math.fround(v * v * v);
+            probs[t]![off + c] = cube;
+            psum += cube;
+          }
+          for (let c = 0; c < C; c++) probs[t]![off + c] = Math.fround(probs[t]![off + c]! / psum);
+          conf[t]![r] = Math.fround(Math.min(0.75, 0.45 + 0.3 * maxS));
+          anyC = true;
+        }
+      }
+      if (!anyC) break;
+    }
+  }
+
+  // Final 1-frame temporal flicker suppression
+  const hardIdx: Int32Array[] = cache.frames.map((f, t) => {
+    const arr = new Int32Array(f.nRegions);
+    for (let r = 0; r < f.nRegions; r++) arr[r] = argmaxRow(probs[t]!, r * C, C);
+    return arr;
+  });
+  for (let t = 1; t < T - 1; t++) {
+    const nr = cache.frames[t]!.nRegions;
+    for (let r = 1; r < nr; r++) {
+      if (locked[t]![r]) continue;
+      const fi = cache.fwdIn[t]![r]!;
+      const bi = cache.bwdIn[t]![r]!;
+      if (fi.length === 0 || bi.length === 0) continue;
+      const [prevR, prevW] = maxByW(fi);
+      const [nextR, nextW] = maxByW(bi);
+      if (prevW >= 0.42 && nextW >= 0.42) {
+        const lp = hardIdx[t - 1]![prevR]!;
+        const ln = hardIdx[t + 1]![nextR]!;
+        if (lp === ln && lp !== bgIdx && hardIdx[t]![r] !== lp) {
+          hardIdx[t]![r] = lp;
+        }
+      }
+    }
+  }
+
+  const outLabels: Int32Array[] = [];
+  const outConf: Float32Array[] = [];
+  for (let t = 0; t < T; t++) {
+    const nr = cache.frames[t]!.nRegions;
+    const rl = new Int32Array(nr);
+    const rc = new Float32Array(nr);
+    const p = probs[t]!;
+    for (let r = 0; r < nr; r++) {
+      rl[r] = labelsSorted[hardIdx[t]![r]!]!;
+      if (locked[t]![r]) {
+        rc[r] = 1.0;
+      } else if (C >= 2) {
+        let top1 = -1;
+        let top2 = -1;
+        const off = r * C;
+        for (let c = 0; c < C; c++) {
+          const v = p[off + c]!;
+          if (v > top1) {
+            top2 = top1;
+            top1 = v;
+          } else if (v > top2) {
+            top2 = v;
+          }
+        }
+        rc[r] = Math.fround((top1 - top2) * conf[t]![r]!);
+      } else {
+        rc[r] = conf[t]![r]!;
+      }
+    }
+    outLabels.push(rl);
+    outConf.push(rc);
+  }
+
+  const renderFrame = (t: number): Int32Array => {
+    const rm = cache.frames[t]!.regionMap;
+    const rl = outLabels[t]!;
+    const out = new Int32Array(rm.length);
+    for (let i = 0; i < rm.length; i++) out[i] = rl[rm[i]!]!;
+    return out;
+  };
+
+  return {
+    regionLabels: outLabels,
+    regionConf: outConf,
+    frames: cache.frames,
+    renderFrame,
+    renderAll: () => Array.from({ length: T }, (_, t) => renderFrame(t)),
+  };
+}

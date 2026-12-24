@@ -1,0 +1,59 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cel-fill"
+version = "0.1.0"
+description = "Zero-ML deterministic 2D cel animation flat-color gap-closing and cross-frame region propagation"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Lumonopolis" }]
+requires-python = ">=3.10"
+keywords = [
+    "cel-animation",
+    "2d-animation",
+    "flat-coloring",
+    "paint-bucket",
+    "krita",
+    "openraster",
+    "trapped-ball",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: End Users/Desktop",
+    "Intended Audience :: Developers",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: C",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Multimedia :: Graphics",
+]
+dependencies = [
+    "numpy>=1.24",
+    "pillow>=10.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/Lumonopolis/cel-fill"
+Repository = "https://github.com/Lumonopolis/cel-fill"
+Studio = "https://lumonopolis.github.io/cel-fill/"
+Issues = "https://github.com/Lumonopolis/cel-fill/issues"
+
+[project.scripts]
+cel-fill = "cel_fill.__main__:main"
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["python"]
+
+[tool.setuptools.package-data]
+cel_fill = ["_accel.c"]

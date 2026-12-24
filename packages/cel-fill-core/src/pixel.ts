@@ -1,0 +1,1141 @@
+// Zero-dependency bit-exact TypeScript mirror of python/cel_fill/_accel.c.
+// Uses exact integer / float32 math so Browser/Node WASM/TS and Python/C99 produce 0 pixel diffs.
+
+const INF_DIST = 1073741823;
+
+function lroundf(x: number): number {
+  const f = Math.fround(x);
+  return f >= 0 ? Math.floor(f + 0.5) : -Math.floor(-f + 0.5);
+}
+
+function edt1dInt(
+  f: Int32Array,
+  d: Int32Array,
+  v: Int32Array,
+  z: Float64Array,
+  n: number
+): void {
+  let k = 0;
+  v[0] = 0;
+  z[0] = -1e18;
+  z[1] = 1e18;
+  for (let q = 1; q < n; q++) {
+    const fq = f[q]!;
+    let s = 0;
+    while (true) {
+      const vk = v[k]!;
+      const fvk = f[vk]!;
+      s = (fq + q * q - (fvk + vk * vk)) / (2.0 * (q - vk));
+      if (s <= z[k]!) {
+        k--;
+        if (k < 0) {
+          k = 0;
+          break;
+        }
+      } else {
+        break;
+      }
+    }
+    k++;
+    v[k] = q;
+    z[k] = s;
+    z[k + 1] = 1e18;
+  }
+  k = 0;
+  for (let q = 0; q < n; q++) {
+    while (z[k + 1]! < q) k++;
+    const vk = v[k]!;
+    const dq = q - vk;
+    const val = dq * dq + f[vk]!;
+    d[q] = val > INF_DIST ? INF_DIST : val;
+  }
+}
+
+export function edtSq(wall: Uint8Array, W: number, H: number): Int32Array {
+  const maxDim = W > H ? W : H;
+  const f = new Int32Array(maxDim);
+  const d = new Int32Array(maxDim);
+  const v = new Int32Array(maxDim);
+  const z = new Float64Array(maxDim + 1);
+  const tmp = new Int32Array(W * H);
+  const out = new Int32Array(W * H);
+
+  for (let x = 0; x < W; x++) {
+    for (let y = 0; y < H; y++) {
+      f[y] = wall[y * W + x] ? 0 : INF_DIST;
+    }
+    edt1dInt(f, d, v, z, H);
+    for (let y = 0; y < H; y++) {
+      tmp[y * W + x] = d[y]!;
+    }
+  }
+  for (let y = 0; y < H; y++) {
+    const base = y * W;
+    for (let x = 0; x < W; x++) f[x] = tmp[base + x]!;
+    edt1dInt(f, d, v, z, W);
+    for (let x = 0; x < W; x++) out[base + x] = d[x]!;
+  }
+  return out;
+}
+
+function applyRidgeHysteresis(
+  inkAlpha: Uint8Array,
+  isInk: Uint8Array,
+  W: number,
+  H: number,
+  inkThreshold: number
+): void {
+  let weakThresh = ((inkThreshold * 3) / 8) | 0;
+  if (weakThresh < 28) weakThresh = 28;
+  if (weakThresh >= inkThreshold || W < 5 || H < 5) return;
+  const N = W * H;
+  const ridge = new Uint8Array(N);
+  const d4x = [1, 0, 1, 1];
+  const d4y = [0, 1, 1, -1];
+  for (let y = 2; y < H - 2; y++) {
+    const row = y * W;
+    for (let x = 2; x < W - 2; x++) {
+      const i = row + x;
+      if (isInk[i]) continue;
+      const c = inkAlpha[i]!;
+      if (c < weakThresh) continue;
+      for (let a = 0; a < 4; a++) {
+        const off = d4y[a]! * W + d4x[a]!;
+        const p1 = inkAlpha[i + off]!;
+        const m1 = inkAlpha[i - off]!;
+        if (c > p1 + 8 && c > m1 + 8) {
+          ridge[i] = 1;
+          break;
+        }
+        const p2 = inkAlpha[i + 2 * off]!;
+        const m2 = inkAlpha[i - 2 * off]!;
+        if (
+          (c > m1 + 8 && c + 10 >= p1 && c > p2 + 8) ||
+          (c > p1 + 8 && c + 10 >= m1 && c > m2 + 8)
+        ) {
+          ridge[i] = 1;
+          break;
+        }
+      }
+    }
+  }
+  const q = new Int32Array(N);
+  let qh = 0;
+  let qt = 0;
+  for (let i = 0; i < N; i++) {
+    if (isInk[i]) q[qt++] = i;
+  }
+  const d8x = [0, 1, 1, 1, 0, -1, -1, -1];
+  const d8y = [-1, -1, 0, 1, 1, 1, 0, -1];
+  while (qh < qt) {
+    const cur = q[qh++]!;
+    const cx = cur % W;
+    const cy = (cur / W) | 0;
+    for (let k = 0; k < 8; k++) {
+      const nx = cx + d8x[k]!;
+      const ny = cy + d8y[k]!;
+      if (nx < 0 || nx >= W || ny < 0 || ny >= H) continue;
+      const ni = ny * W + nx;
+      if (ridge[ni] && !isInk[ni]) {
+        isInk[ni] = 1;
+        q[qt++] = ni;
+      }
+    }
+  }
+}
+
+export function extractInk(
+  gray: Uint8Array,
+  W: number,
+  H: number,
+  inkThreshold = 96,
+  denoiseMode = 1
+): { inkAlpha: Uint8Array; isInk: Uint8Array } {
+  const N = W * H;
+  const inkAlpha = new Uint8Array(N);
+  const isInk = new Uint8Array(N);
+
+  let useDenoise = denoiseMode === 2;
+  if (denoiseMode === 1) {
+    let sum = 0.0;
+    let sum2 = 0.0;
+    let cnt = 0;
+    for (let y = 0; y < H; y++) {
+      if (y >= 4 && y < H - 4) continue;
+      for (let x = 0; x < W; x++) {
+        const val = gray[y * W + x]!;
+        if (val > 170) {
+          sum += val;
+          sum2 += val * val;
+          cnt++;
+        }
+      }
+    }
+    if (cnt > 64) {
+      const mean = sum / cnt;
+      const variance = sum2 / cnt - mean * mean;
+      if (variance > 25.0) useDenoise = true;
+    }
+  }
+
+  if (!useDenoise) {
+    for (let i = 0; i < N; i++) {
+      const a = 255 - gray[i]!;
+      inkAlpha[i] = a;
+      isInk[i] = a >= inkThreshold ? 1 : 0;
+    }
+    applyRidgeHysteresis(inkAlpha, isInk, W, H, inkThreshold);
+    return { inkAlpha, isInk };
+  }
+
+  const bw = (W + 7) >> 3;
+  const bh = (H + 7) >> 3;
+  const bgGrid = new Uint8Array(bw * bh);
+  for (let by = 0; by < bh; by++) {
+    const y0 = by << 3;
+    const y1 = y0 + 8 > H ? H : y0 + 8;
+    for (let bx = 0; bx < bw; bx++) {
+      const x0 = bx << 3;
+      const x1 = x0 + 8 > W ? W : x0 + 8;
+      let sum = 0;
+      let cnt = 0;
+      let mx = 0;
+      for (let y = y0; y < y1; y++) {
+        for (let x = x0; x < x1; x++) {
+          const v = gray[y * W + x]!;
+          if (v > mx) mx = v;
+          if (v > 180) {
+            sum += v;
+            cnt++;
+          }
+        }
+      }
+      bgGrid[by * bw + bx] = cnt > 8 ? (sum / cnt) | 0 : mx > 180 ? mx : 240;
+    }
+  }
+
+  const bgSm = new Uint8Array(bw * bh);
+  for (let by = 0; by < bh; by++) {
+    for (let bx = 0; bx < bw; bx++) {
+      let acc = 0;
+      let cnt = 0;
+      for (let dy = -1; dy <= 1; dy++) {
+        const ny = by + dy;
+        if (ny < 0 || ny >= bh) continue;
+        for (let dx = -1; dx <= 1; dx++) {
+          const nx = bx + dx;
+          if (nx < 0 || nx >= bw) continue;
+          acc += bgGrid[ny * bw + nx]!;
+          cnt++;
+        }
+      }
+      bgSm[by * bw + bx] = (acc / cnt) | 0;
+    }
+  }
+
+  const raw = new Uint8Array(N);
+  for (let y = 0; y < H; y++) {
+    let by = y >> 3;
+    if (by >= bh) by = bh - 1;
+    for (let x = 0; x < W; x++) {
+      let bx = x >> 3;
+      if (bx >= bw) bx = bw - 1;
+      const bg = bgSm[by * bw + bx]!;
+      const g = gray[y * W + x]!;
+      const diff = bg - g;
+      if (diff <= 18) {
+        raw[y * W + x] = 0;
+      } else {
+        const v = ((diff * 255) / (bg > 32 ? bg : 32)) | 0;
+        raw[y * W + x] = v > 255 ? 255 : v;
+      }
+    }
+  }
+
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) {
+      const idx = y * W + x;
+      const v = raw[idx]!;
+      if (v < 35) {
+        inkAlpha[idx] = 0;
+        isInk[idx] = 0;
+        continue;
+      }
+      let nbStrong = 0;
+      for (let dy = -1; dy <= 1; dy++) {
+        const ny = y + dy;
+        if (ny < 0 || ny >= H) continue;
+        for (let dx = -1; dx <= 1; dx++) {
+          if (dx === 0 && dy === 0) continue;
+          const nx = x + dx;
+          if (nx < 0 || nx >= W) continue;
+          if (raw[ny * W + nx]! >= 48) nbStrong++;
+        }
+      }
+      if (nbStrong < 2 && v < 180) {
+        inkAlpha[idx] = 0;
+        isInk[idx] = 0;
+      } else {
+        inkAlpha[idx] = v;
+        isInk[idx] = v >= inkThreshold ? 1 : 0;
+      }
+    }
+  }
+  applyRidgeHysteresis(inkAlpha, isInk, W, H, inkThreshold);
+  return { inkAlpha, isInk };
+}
+
+function zhangSuenThinFast(src: Uint8Array, W: number, H: number, maxIters: number): Uint8Array {
+  const N = W * H;
+  const skel = new Uint8Array(src);
+  let active = new Int32Array(N);
+  let nextAct = new Int32Array(N);
+  const remIdx = new Int32Array(N);
+  let nAct = 0;
+  for (let y = 1; y < H - 1; y++) {
+    const row = y * W;
+    for (let x = 1; x < W - 1; x++) {
+      if (skel[row + x]) active[nAct++] = row + x;
+    }
+  }
+
+  for (let it = 0; it < maxIters && nAct > 0; it++) {
+    let changed = false;
+    for (let step = 0; step < 2; step++) {
+      let nRem = 0;
+      let nNext = 0;
+      for (let k = 0; k < nAct; k++) {
+        const i = active[k]!;
+        if (!skel[i]) continue;
+        const p2 = skel[i - W]!;
+        const p3 = skel[i - W + 1]!;
+        const p4 = skel[i + 1]!;
+        const p5 = skel[i + W + 1]!;
+        const p6 = skel[i + W]!;
+        const p7 = skel[i + W - 1]!;
+        const p8 = skel[i - 1]!;
+        const p9 = skel[i - W - 1]!;
+        const B = p2 + p3 + p4 + p5 + p6 + p7 + p8 + p9;
+        if (B >= 2 && B <= 6) {
+          const A =
+            (!p2 && p3 ? 1 : 0) +
+            (!p3 && p4 ? 1 : 0) +
+            (!p4 && p5 ? 1 : 0) +
+            (!p5 && p6 ? 1 : 0) +
+            (!p6 && p7 ? 1 : 0) +
+            (!p7 && p8 ? 1 : 0) +
+            (!p8 && p9 ? 1 : 0) +
+            (!p9 && p2 ? 1 : 0);
+          if (A === 1) {
+            const cond =
+              step === 0
+                ? p2 * p4 * p6 === 0 && p4 * p6 * p8 === 0
+                : p2 * p4 * p8 === 0 && p2 * p6 * p8 === 0;
+            if (cond) {
+              remIdx[nRem++] = i;
+              changed = true;
+              continue;
+            }
+          }
+        }
+        nextAct[nNext++] = i;
+      }
+      for (let k = 0; k < nRem; k++) skel[remIdx[k]!] = 0;
+      const tmp = active;
+      active = nextAct;
+      nextAct = tmp;
+      nAct = nNext;
+    }
+    if (!changed) break;
+  }
+  return skel;
+}
+
+function drawBarrierLine(
+  barrier: Uint8Array,
+  W: number,
+  H: number,
+  x0: number,
+  y0: number,
+  x1: number,
+  y1: number
+): void {
+  const dx = Math.abs(x1 - x0);
+  const sx = x0 < x1 ? 1 : -1;
+  const dy = -Math.abs(y1 - y0);
+  const sy = y0 < y1 ? 1 : -1;
+  let err = dx + dy;
+  while (true) {
+    if (x0 >= 0 && x0 < W && y0 >= 0 && y0 < H) barrier[y0 * W + x0] = 1;
+    if (x0 === x1 && y0 === y1) break;
+    const e2 = 2 * err;
+    const prevX = x0;
+    if (e2 >= dy) {
+      err += dy;
+      x0 += sx;
+    }
+    if (e2 <= dx) {
+      err += dx;
+      y0 += sy;
+    }
+    if (e2 >= dy && e2 <= dx) {
+      if (prevX >= 0 && prevX < W && y0 >= 0 && y0 < H) barrier[y0 * W + prevX] = 1;
+    }
+  }
+}
+
+interface Endpoint {
+  x: number;
+  y: number;
+  tx: number;
+  ty: number;
+  compLen: number;
+  used: boolean;
+}
+
+function bridgeGapsInternal(
+  isInk: Uint8Array,
+  W: number,
+  H: number,
+  maxGapPx: number
+): Uint8Array {
+  const N = W * H;
+  const barrier = new Uint8Array(N);
+  if (maxGapPx <= 0) return barrier;
+
+  const skel = zhangSuenThinFast(isInk, W, H, 8);
+  const eps: Endpoint[] = [];
+  const d8x = [0, 1, 1, 1, 0, -1, -1, -1];
+  const d8y = [-1, -1, 0, 1, 1, 1, 0, -1];
+  const traceX = new Int32Array(12);
+  const traceY = new Int32Array(12);
+
+  for (let y = 1; y < H - 1; y++) {
+    const row = y * W;
+    for (let x = 1; x < W - 1; x++) {
+      const idx = row + x;
+      if (!skel[idx]) continue;
+      const nb =
+        skel[idx - W]! +
+        skel[idx - W + 1]! +
+        skel[idx + 1]! +
+        skel[idx + W + 1]! +
+        skel[idx + W]! +
+        skel[idx + W - 1]! +
+        skel[idx - 1]! +
+        skel[idx - W - 1]!;
+      if (nb === 1) {
+        let cx = x;
+        let cy = y;
+        let px = -1;
+        let py = -1;
+        let tlen = 0;
+        traceX[tlen] = cx;
+        traceY[tlen] = cy;
+        tlen++;
+        for (let s = 0; s < 10; s++) {
+          let nx = -1;
+          let ny = -1;
+          let cnt = 0;
+          for (let k = 0; k < 8; k++) {
+            const tx = cx + d8x[k]!;
+            const ty = cy + d8y[k]!;
+            if (tx === px && ty === py) continue;
+            if (tx < 0 || tx >= W || ty < 0 || ty >= H) continue;
+            if (skel[ty * W + tx]) {
+              nx = tx;
+              ny = ty;
+              cnt++;
+            }
+          }
+          if (cnt === 0) break;
+          px = cx;
+          py = cy;
+          cx = nx;
+          cy = ny;
+          traceX[tlen] = cx;
+          traceY[tlen] = cy;
+          tlen++;
+          if (cnt > 1) break;
+        }
+        const ref = tlen > 1 ? tlen - 1 : 0;
+        const dx = Math.fround(x - traceX[ref]!);
+        const dy = Math.fround(y - traceY[ref]!);
+        const ln = Math.fround(Math.sqrt(Math.fround(Math.fround(dx * dx) + Math.fround(dy * dy))));
+        if (ln < Math.fround(1e-4)) continue;
+        eps.push({
+          x,
+          y,
+          tx: Math.fround(dx / ln),
+          ty: Math.fround(dy / ln),
+          compLen: tlen,
+          used: false,
+        });
+      }
+    }
+  }
+
+  const maxSearchF = Math.fround(maxGapPx + 6);
+  for (let i = 0; i < eps.length; i++) {
+    const ei = eps[i]!;
+    if (ei.used) continue;
+    let bestJ = -1;
+    let bestScore = Math.fround(1e9);
+    for (let j = i + 1; j < eps.length; j++) {
+      const ej = eps[j]!;
+      if (ej.used) continue;
+      const dx = Math.fround(ej.x - ei.x);
+      const dy = Math.fround(ej.y - ei.y);
+      const dist = Math.fround(Math.sqrt(Math.fround(Math.fround(dx * dx) + Math.fround(dy * dy))));
+      if (dist < 2.0 || dist > maxSearchF) continue;
+      const ux = Math.fround(dx / dist);
+      const uy = Math.fround(dy / dist);
+      const alignI = Math.fround(Math.fround(ei.tx * ux) + Math.fround(ei.ty * uy));
+      const alignJ = Math.fround(-Math.fround(Math.fround(ej.tx * ux) + Math.fround(ej.ty * uy)));
+      if (alignI < Math.fround(0.25) || alignJ < Math.fround(0.25)) continue;
+      const steps = dist | 0;
+      let openCnt = 0;
+      for (let s = 1; s < steps; s++) {
+        const mx = lroundf(Math.fround(ei.x + Math.fround(ux * s)));
+        const my = lroundf(Math.fround(ei.y + Math.fround(uy * s)));
+        if (mx >= 0 && mx < W && my >= 0 && my < H && !isInk[my * W + mx]) openCnt++;
+      }
+      if (openCnt < 1) continue;
+      if (ei.compLen <= 4 && ej.compLen <= 4 && dist < 8.0) continue;
+      const score = Math.fround(
+        dist * Math.fround(Math.fround(2.2) - Math.fround(0.5 * Math.fround(alignI + alignJ)))
+      );
+      if (score < bestScore) {
+        bestScore = score;
+        bestJ = j;
+      }
+    }
+    if (bestJ >= 0) {
+      const ej = eps[bestJ]!;
+      drawBarrierLine(barrier, W, H, ei.x, ei.y, ej.x, ej.y);
+      ei.used = true;
+      ej.used = true;
+    }
+  }
+
+  const rayMax = maxGapPx + 4;
+  for (let i = 0; i < eps.length; i++) {
+    const ei = eps[i]!;
+    if (ei.used || ei.compLen <= 7) continue;
+    let hitX = -1;
+    let hitY = -1;
+    let leftInk = false;
+    for (let step = 2; step <= rayMax; step++) {
+      const fx = Math.fround(ei.x + Math.fround(ei.tx * step));
+      const fy = Math.fround(ei.y + Math.fround(ei.ty * step));
+      const rx = lroundf(fx);
+      const ry = lroundf(fy);
+      if (rx < 0 || rx >= W || ry < 0 || ry >= H) {
+        let outDot = Math.fround(0.0);
+        if (rx < 0) outDot = Math.fround(-ei.tx);
+        else if (rx >= W) outDot = ei.tx;
+        if (ry < 0 && Math.fround(-ei.ty) > outDot) outDot = Math.fround(-ei.ty);
+        else if (ry >= H && ei.ty > outDot) outDot = ei.ty;
+        if (outDot >= Math.fround(0.45)) {
+          hitX = rx < 0 ? 0 : rx >= W ? W - 1 : rx;
+          hitY = ry < 0 ? 0 : ry >= H ? H - 1 : ry;
+        }
+        break;
+      }
+      if (!isInk[ry * W + rx]) {
+        leftInk = true;
+      } else if (leftInk) {
+        hitX = rx;
+        hitY = ry;
+        break;
+      }
+      if (leftInk) {
+        const px = Math.fround(-ei.ty);
+        const py = ei.tx;
+        const latMax = Math.fround(Math.fround(0.38) * step) | 0;
+        for (let lat = 1; lat <= latMax; lat++) {
+          for (let sgn = -1; sgn <= 1; sgn += 2) {
+            const sx = lroundf(Math.fround(fx + Math.fround(px * (lat * sgn))));
+            const sy = lroundf(Math.fround(fy + Math.fround(py * (lat * sgn))));
+            if (sx >= 0 && sx < W && sy >= 0 && sy < H && isInk[sy * W + sx]) {
+              hitX = sx;
+              hitY = sy;
+              break;
+            }
+          }
+          if (hitX >= 0) break;
+        }
+        if (hitX >= 0) break;
+      }
+    }
+    if (hitX >= 0) {
+      drawBarrierLine(barrier, W, H, ei.x, ei.y, hitX, hitY);
+      ei.used = true;
+    }
+  }
+  return barrier;
+}
+
+export function segmentFrame(
+  isInk: Uint8Array,
+  inkAlpha: Uint8Array,
+  W: number,
+  H: number,
+  maxGapPx = 8,
+  sliverMaxArea = 24
+): { regionMap: Int32Array; edtSqOut: Int32Array; nRegions: number } {
+  if (W <= 0 || H <= 0) {
+    return { regionMap: new Int32Array(0), edtSqOut: new Int32Array(0), nRegions: 1 };
+  }
+  maxGapPx = Math.max(0, Math.min(64, maxGapPx | 0));
+  const N = W * H;
+  const barrier = bridgeGapsInternal(isInk, W, H, maxGapPx);
+  const wall = new Uint8Array(N);
+  const regionMap = new Int32Array(N);
+  for (let i = 0; i < N; i++) {
+    wall[i] = isInk[i] || barrier[i] ? 1 : 0;
+    regionMap[i] = -1;
+  }
+
+  const edtSqOut = edtSq(wall, W, H);
+  const rGuard = maxGapPx > 2 ? ((maxGapPx + 1) >> 1) : 1;
+  const rGuardSq = rGuard * rGuard;
+  const bgCore = new Uint8Array(N);
+  const queue = new Int32Array(N);
+
+  let qh = 0;
+  let qt = 0;
+  const corners = [0, W - 1, (H - 1) * W, (H - 1) * W + (W - 1)];
+  for (let c = 0; c < 4; c++) {
+    const ci = corners[c]!;
+    if (!wall[ci] && edtSqOut[ci]! >= rGuardSq && !bgCore[ci]) {
+      bgCore[ci] = 1;
+      queue[qt++] = ci;
+    }
+  }
+  if (qt === 0) {
+    for (let x = 0; x < W; x++) {
+      const i0 = x;
+      const i1 = (H - 1) * W + x;
+      if (!wall[i0] && edtSqOut[i0]! >= rGuardSq && !bgCore[i0]) {
+        bgCore[i0] = 1;
+        queue[qt++] = i0;
+      }
+      if (!wall[i1] && edtSqOut[i1]! >= rGuardSq && !bgCore[i1]) {
+        bgCore[i1] = 1;
+        queue[qt++] = i1;
+      }
+    }
+    for (let y = 0; y < H; y++) {
+      const i0 = y * W;
+      const i1 = y * W + (W - 1);
+      if (!wall[i0] && edtSqOut[i0]! >= rGuardSq && !bgCore[i0]) {
+        bgCore[i0] = 1;
+        queue[qt++] = i0;
+      }
+      if (!wall[i1] && edtSqOut[i1]! >= rGuardSq && !bgCore[i1]) {
+        bgCore[i1] = 1;
+        queue[qt++] = i1;
+      }
+    }
+  }
+  const d4x = [1, -1, 0, 0];
+  const d4y = [0, 0, 1, -1];
+  const Wm1 = W - 1;
+  const Hm1 = H - 1;
+  while (qh < qt) {
+    const cur = queue[qh++]!;
+    const cy = (cur / W) | 0;
+    const cx = cur - cy * W;
+    if (cx < Wm1) {
+      const ni = cur + 1;
+      if (!wall[ni] && !bgCore[ni] && edtSqOut[ni]! >= rGuardSq) { bgCore[ni] = 1; queue[qt++] = ni; }
+    }
+    if (cx > 0) {
+      const ni = cur - 1;
+      if (!wall[ni] && !bgCore[ni] && edtSqOut[ni]! >= rGuardSq) { bgCore[ni] = 1; queue[qt++] = ni; }
+    }
+    if (cy < Hm1) {
+      const ni = cur + W;
+      if (!wall[ni] && !bgCore[ni] && edtSqOut[ni]! >= rGuardSq) { bgCore[ni] = 1; queue[qt++] = ni; }
+    }
+    if (cy > 0) {
+      const ni = cur - W;
+      if (!wall[ni] && !bgCore[ni] && edtSqOut[ni]! >= rGuardSq) { bgCore[ni] = 1; queue[qt++] = ni; }
+    }
+  }
+
+  qh = 0;
+  qt = 0;
+  for (let i = 0; i < N; i++) {
+    if (bgCore[i]) {
+      regionMap[i] = 0;
+      queue[qt++] = i;
+    }
+  }
+  while (qh < qt) {
+    const cur = queue[qh++]!;
+    const cy = (cur / W) | 0;
+    const cx = cur - cy * W;
+    const ce = edtSqOut[cur]!;
+    if (cx < Wm1) {
+      const ni = cur + 1;
+      if (!wall[ni] && regionMap[ni] === -1 && edtSqOut[ni]! <= ce) { regionMap[ni] = 0; queue[qt++] = ni; }
+    }
+    if (cx > 0) {
+      const ni = cur - 1;
+      if (!wall[ni] && regionMap[ni] === -1 && edtSqOut[ni]! <= ce) { regionMap[ni] = 0; queue[qt++] = ni; }
+    }
+    if (cy < Hm1) {
+      const ni = cur + W;
+      if (!wall[ni] && regionMap[ni] === -1 && edtSqOut[ni]! <= ce) { regionMap[ni] = 0; queue[qt++] = ni; }
+    }
+    if (cy > 0) {
+      const ni = cur - W;
+      if (!wall[ni] && regionMap[ni] === -1 && edtSqOut[ni]! <= ce) { regionMap[ni] = 0; queue[qt++] = ni; }
+    }
+  }
+  let nextId = 1;
+  for (let i = 0; i < N; i++) {
+    if (wall[i] || regionMap[i] !== -1) continue;
+    const rid = nextId++;
+    qh = 0;
+    qt = 0;
+    regionMap[i] = rid;
+    queue[qt++] = i;
+    let maxE = edtSqOut[i]!;
+    let touchesBorder = false;
+    while (qh < qt) {
+      const cur = queue[qh++]!;
+      const cx = cur % W;
+      const cy = (cur / W) | 0;
+      if (cx === 0 || cx === W - 1 || cy === 0 || cy === H - 1) touchesBorder = true;
+      if (edtSqOut[cur]! > maxE) maxE = edtSqOut[cur]!;
+      for (let k = 0; k < 4; k++) {
+        const nx = cx + d4x[k]!;
+        const ny = cy + d4y[k]!;
+        if (nx < 0 || nx >= W || ny < 0 || ny >= H) continue;
+        const ni = ny * W + nx;
+        if (!wall[ni] && regionMap[ni] === -1) {
+          regionMap[ni] = rid;
+          queue[qt++] = ni;
+        }
+      }
+    }
+    if ((qt <= sliverMaxArea && maxE <= 2) || (touchesBorder && qt <= 16)) {
+      for (let k = 0; k < qt; k++) regionMap[queue[k]!] = -1;
+      nextId--;
+    }
+  }
+
+  qh = 0;
+  qt = 0;
+  for (let pass = 0; pass < 2; pass++) {
+    for (let i = 0; i < N; i++) {
+      const r = regionMap[i]!;
+      if (r < 0) continue;
+      if ((pass === 0 && r === 0) || (pass === 1 && r > 0)) continue;
+      const cx = i % W;
+      const cy = (i / W) | 0;
+      let onBoundary = false;
+      for (let k = 0; k < 4; k++) {
+        const nx = cx + d4x[k]!;
+        const ny = cy + d4y[k]!;
+        if (nx >= 0 && nx < W && ny >= 0 && ny < H && regionMap[ny * W + nx] === -1) {
+          onBoundary = true;
+          break;
+        }
+      }
+      if (onBoundary) queue[qt++] = i;
+    }
+  }
+  while (qh < qt) {
+    const cur = queue[qh++]!;
+    const r = regionMap[cur]!;
+    const cy = (cur / W) | 0;
+    const cx = cur - cy * W;
+    if (cx < Wm1) {
+      const ni = cur + 1;
+      if (regionMap[ni] === -1) { regionMap[ni] = r; queue[qt++] = ni; }
+    }
+    if (cx > 0) {
+      const ni = cur - 1;
+      if (regionMap[ni] === -1) { regionMap[ni] = r; queue[qt++] = ni; }
+    }
+    if (cy < Hm1) {
+      const ni = cur + W;
+      if (regionMap[ni] === -1) { regionMap[ni] = r; queue[qt++] = ni; }
+    }
+    if (cy > 0) {
+      const ni = cur - W;
+      if (regionMap[ni] === -1) { regionMap[ni] = r; queue[qt++] = ni; }
+    }
+  }
+  for (let i = 0; i < N; i++) {
+    if (regionMap[i]! < 0) regionMap[i] = 0;
+  }
+
+  // Step 5: 1-px AA-fringe cleanup (identical order to _accel.c)
+  let nFix = 0;
+  for (let y = 0; y < H; y++) {
+    const row = y * W;
+    for (let x = 0; x < W; x++) {
+      const i = row + x;
+      if (regionMap[i] !== 0 || inkAlpha[i]! < 32) continue;
+      let found = 0;
+      for (let k = 0; k < 4; k++) {
+        const nx = x + d4x[k]!;
+        const ny = y + d4y[k]!;
+        if (nx >= 0 && nx < W && ny >= 0 && ny < H) {
+          const nr = regionMap[ny * W + nx]!;
+          if (nr > 0) {
+            found = nr;
+            break;
+          }
+        }
+      }
+      if (found > 0) queue[nFix++] = i;
+    }
+  }
+  if (nFix > 0) {
+    const newR = new Int32Array(nFix);
+    for (let idx = 0; idx < nFix; idx++) {
+      const i = queue[idx]!;
+      const x = i % W;
+      const y = (i / W) | 0;
+      let found = 0;
+      for (let k = 0; k < 4; k++) {
+        const nx = x + d4x[k]!;
+        const ny = y + d4y[k]!;
+        if (nx >= 0 && nx < W && ny >= 0 && ny < H) {
+          const nr = regionMap[ny * W + nx]!;
+          if (nr > 0) {
+            found = nr;
+            break;
+          }
+        }
+      }
+      newR[idx] = found;
+    }
+    for (let idx = 0; idx < nFix; idx++) {
+      if (newR[idx]! > 0) regionMap[queue[idx]!] = newR[idx]!;
+    }
+  }
+
+  return { regionMap, edtSqOut, nRegions: nextId };
+}
+
+export function computeCoarseFlow(
+  edtA: Int32Array,
+  edtB: Int32Array,
+  W: number,
+  H: number,
+  initDx4: number,
+  initDy4: number
+): { flowX: Float32Array; flowY: Float32Array; W4: number; H4: number } {
+  const W4 = (W + 3) >> 2;
+  const H4 = (H + 3) >> 2;
+  const W8 = (W4 + 1) >> 1;
+  const H8 = (H4 + 1) >> 1;
+  const W16 = (W8 + 1) >> 1;
+  const H16 = (H8 + 1) >> 1;
+
+  const d4a = new Uint8Array(W4 * H4);
+  const d4b = new Uint8Array(W4 * H4);
+  for (let y = 0; y < H4; y++) {
+    const sy = y << 2 >= H ? H - 1 : y << 2;
+    for (let x = 0; x < W4; x++) {
+      const sx = x << 2 >= W ? W - 1 : x << 2;
+      const va = Math.fround(Math.fround(Math.sqrt(Math.fround(edtA[sy * W + sx]!))) + 0.5) | 0;
+      const vb = Math.fround(Math.fround(Math.sqrt(Math.fround(edtB[sy * W + sx]!))) + 0.5) | 0;
+      d4a[y * W4 + x] = va > 48 ? 48 : va;
+      d4b[y * W4 + x] = vb > 48 ? 48 : vb;
+    }
+  }
+
+  const d8a = new Uint8Array(W8 * H8);
+  const d8b = new Uint8Array(W8 * H8);
+  for (let y = 0; y < H8; y++) {
+    const y0 = y << 1;
+    const y1 = y0 + 1 < H4 ? y0 + 1 : y0;
+    for (let x = 0; x < W8; x++) {
+      const x0 = x << 1;
+      const x1 = x0 + 1 < W4 ? x0 + 1 : x0;
+      d8a[y * W8 + x] = (d4a[y0 * W4 + x0]! + d4a[y0 * W4 + x1]! + d4a[y1 * W4 + x0]! + d4a[y1 * W4 + x1]!) >> 2;
+      d8b[y * W8 + x] = (d4b[y0 * W4 + x0]! + d4b[y0 * W4 + x1]! + d4b[y1 * W4 + x0]! + d4b[y1 * W4 + x1]!) >> 2;
+    }
+  }
+
+  const d16a = new Uint8Array(W16 * H16);
+  const d16b = new Uint8Array(W16 * H16);
+  for (let y = 0; y < H16; y++) {
+    const y0 = y << 1;
+    const y1 = y0 + 1 < H8 ? y0 + 1 : y0;
+    for (let x = 0; x < W16; x++) {
+      const x0 = x << 1;
+      const x1 = x0 + 1 < W8 ? x0 + 1 : x0;
+      d16a[y * W16 + x] = (d8a[y0 * W8 + x0]! + d8a[y0 * W8 + x1]! + d8a[y1 * W8 + x0]! + d8a[y1 * W8 + x1]!) >> 2;
+      d16b[y * W16 + x] = (d8b[y0 * W8 + x0]! + d8b[y0 * W8 + x1]! + d8b[y1 * W8 + x0]! + d8b[y1 * W8 + x1]!) >> 2;
+    }
+  }
+
+  const fx16 = new Int16Array(W16 * H16);
+  const fy16 = new Int16Array(W16 * H16);
+  const c16x = (initDx4 / 4) | 0;
+  const c16y = (initDy4 / 4) | 0;
+  for (let y = 0; y < H16; y++) {
+    for (let x = 0; x < W16; x++) {
+      if (d16a[y * W16 + x]! >= 44) {
+        fx16[y * W16 + x] = c16x;
+        fy16[y * W16 + x] = c16y;
+        continue;
+      }
+      let bestSad = 1000000000;
+      let bx = c16x;
+      let by = c16y;
+      for (let dy = c16y - 6; dy <= c16y + 6; dy++) {
+        for (let dx = c16x - 6; dx <= c16x + 6; dx++) {
+          let sad = (Math.abs(dx - c16x) + Math.abs(dy - c16y)) * 2;
+          for (let py = -2; py <= 2; py++) {
+            let ay = y + py;
+            if (ay < 0) ay = 0;
+            if (ay >= H16) ay = H16 - 1;
+            let qy = ay + dy;
+            if (qy < 0) qy = 0;
+            if (qy >= H16) qy = H16 - 1;
+            for (let px = -2; px <= 2; px++) {
+              let ax = x + px;
+              if (ax < 0) ax = 0;
+              if (ax >= W16) ax = W16 - 1;
+              let qx = ax + dx;
+              if (qx < 0) qx = 0;
+              if (qx >= W16) qx = W16 - 1;
+              sad += Math.abs(d16a[ay * W16 + ax]! - d16b[qy * W16 + qx]!);
+            }
+          }
+          if (sad < bestSad) {
+            bestSad = sad;
+            bx = dx;
+            by = dy;
+          }
+        }
+      }
+      fx16[y * W16 + x] = bx;
+      fy16[y * W16 + x] = by;
+    }
+  }
+
+  const fx8 = new Int16Array(W8 * H8);
+  const fy8 = new Int16Array(W8 * H8);
+  for (let y = 0; y < H8; y++) {
+    const py16 = y >> 1 >= H16 ? H16 - 1 : y >> 1;
+    for (let x = 0; x < W8; x++) {
+      const px16 = x >> 1 >= W16 ? W16 - 1 : x >> 1;
+      const gx = fx16[py16 * W16 + px16]! * 2;
+      const gy = fy16[py16 * W16 + px16]! * 2;
+      if (d8a[y * W8 + x]! >= 44) {
+        fx8[y * W8 + x] = gx;
+        fy8[y * W8 + x] = gy;
+        continue;
+      }
+      let bestSad = 1000000000;
+      let bx = gx;
+      let by = gy;
+      for (let dy = gy - 2; dy <= gy + 2; dy++) {
+        for (let dx = gx - 2; dx <= gx + 2; dx++) {
+          let sad = (Math.abs(dx - gx) + Math.abs(dy - gy)) * 2;
+          for (let py = -2; py <= 2; py++) {
+            let ay = y + py;
+            if (ay < 0) ay = 0;
+            if (ay >= H8) ay = H8 - 1;
+            let qy = ay + dy;
+            if (qy < 0) qy = 0;
+            if (qy >= H8) qy = H8 - 1;
+            for (let px = -2; px <= 2; px++) {
+              let ax = x + px;
+              if (ax < 0) ax = 0;
+              if (ax >= W8) ax = W8 - 1;
+              let qx = ax + dx;
+              if (qx < 0) qx = 0;
+              if (qx >= W8) qx = W8 - 1;
+              sad += Math.abs(d8a[ay * W8 + ax]! - d8b[qy * W8 + qx]!);
+            }
+          }
+          if (sad < bestSad) {
+            bestSad = sad;
+            bx = dx;
+            by = dy;
+          }
+        }
+      }
+      fx8[y * W8 + x] = bx;
+      fy8[y * W8 + x] = by;
+    }
+  }
+
+  const fx4 = new Int16Array(W4 * H4);
+  const fy4 = new Int16Array(W4 * H4);
+  for (let y = 0; y < H4; y++) {
+    const py8 = y >> 1 >= H8 ? H8 - 1 : y >> 1;
+    for (let x = 0; x < W4; x++) {
+      const px8 = x >> 1 >= W8 ? W8 - 1 : x >> 1;
+      const gx = fx8[py8 * W8 + px8]! * 2;
+      const gy = fy8[py8 * W8 + px8]! * 2;
+      if (d4a[y * W4 + x]! >= 44) {
+        fx4[y * W4 + x] = gx;
+        fy4[y * W4 + x] = gy;
+        continue;
+      }
+      let bestSad = 1000000000;
+      let bx = gx;
+      let by = gy;
+      for (let dy = gy - 2; dy <= gy + 2; dy++) {
+        for (let dx = gx - 2; dx <= gx + 2; dx++) {
+          let sad = Math.abs(dx - gx) + Math.abs(dy - gy);
+          for (let py = -1; py <= 1; py++) {
+            let ay = y + py;
+            if (ay < 0) ay = 0;
+            if (ay >= H4) ay = H4 - 1;
+            let qy = ay + dy;
+            if (qy < 0) qy = 0;
+            if (qy >= H4) qy = H4 - 1;
+            for (let px = -1; px <= 1; px++) {
+              let ax = x + px;
+              if (ax < 0) ax = 0;
+              if (ax >= W4) ax = W4 - 1;
+              let qx = ax + dx;
+              if (qx < 0) qx = 0;
+              if (qx >= W4) qx = W4 - 1;
+              sad += Math.abs(d4a[ay * W4 + ax]! - d4b[qy * W4 + qx]!);
+            }
+          }
+          if (sad < bestSad) {
+            bestSad = sad;
+            bx = dx;
+            by = dy;
+          }
+        }
+      }
+      fx4[y * W4 + x] = bx;
+      fy4[y * W4 + x] = by;
+    }
+  }
+
+  const flowX = new Float32Array(W4 * H4);
+  const flowY = new Float32Array(W4 * H4);
+  for (let y = 0; y < H4; y++) {
+    for (let x = 0; x < W4; x++) {
+      let sx = 0;
+      let sy = 0;
+      let cnt = 0;
+      for (let dy = -1; dy <= 1; dy++) {
+        const ny = y + dy;
+        if (ny < 0 || ny >= H4) continue;
+        for (let dx = -1; dx <= 1; dx++) {
+          const nx = x + dx;
+          if (nx < 0 || nx >= W4) continue;
+          sx += fx4[ny * W4 + nx]!;
+          sy += fy4[ny * W4 + nx]!;
+          cnt++;
+        }
+      }
+      flowX[y * W4 + x] = Math.fround(sx / cnt);
+      flowY[y * W4 + x] = Math.fround(sy / cnt);
+    }
+  }
+  return { flowX, flowY, W4, H4 };
+}
+
+export function regionStatsAndRag(
+  regionMap: Int32Array,
+  W: number,
+  H: number,
+  nRegions: number
+): {
+  area: Int32Array;
+  sumX: Float64Array;
+  sumY: Float64Array;
+  bbox: Int32Array;
+  perim: Int32Array;
+  ragCounts: Int32Array;
+} {
+  const area = new Int32Array(nRegions);
+  const sumX = new Float64Array(nRegions);
+  const sumY = new Float64Array(nRegions);
+  const bbox = new Int32Array(nRegions * 4);
+  const perim = new Int32Array(nRegions);
+  const ragCounts = new Int32Array(nRegions * nRegions);
+
+  for (let r = 0; r < nRegions; r++) {
+    bbox[r * 4 + 0] = W;
+    bbox[r * 4 + 1] = H;
+    bbox[r * 4 + 2] = 0;
+    bbox[r * 4 + 3] = 0;
+  }
+
+  for (let y = 0; y < H; y++) {
+    const row = y * W;
+    for (let x = 0; x < W; x++) {
+      const r = regionMap[row + x]!;
+      if (r < 0 || r >= nRegions) continue;
+      area[r]!++;
+      sumX[r]! += x;
+      sumY[r]! += y;
+      if (x < bbox[r * 4 + 0]!) bbox[r * 4 + 0] = x;
+      if (y < bbox[r * 4 + 1]!) bbox[r * 4 + 1] = y;
+      if (x > bbox[r * 4 + 2]!) bbox[r * 4 + 2] = x;
+      if (y > bbox[r * 4 + 3]!) bbox[r * 4 + 3] = y;
+
+      if (x + 1 < W) {
+        const r2 = regionMap[row + x + 1]!;
+        if (r2 !== r && r2 >= 0 && r2 < nRegions) {
+          perim[r]!++;
+          perim[r2]!++;
+          ragCounts[r * nRegions + r2]!++;
+          ragCounts[r2 * nRegions + r]!++;
+        }
+      }
+      if (y + 1 < H) {
+        const r2 = regionMap[row + W + x]!;
+        if (r2 !== r && r2 >= 0 && r2 < nRegions) {
+          perim[r]!++;
+          perim[r2]!++;
+          ragCounts[r * nRegions + r2]!++;
+          ragCounts[r2 * nRegions + r]!++;
+        }
+      }
+    }
+  }
+  return { area, sumX, sumY, bbox, perim, ragCounts };
+}
+
+export function warpedOverlap(
+  rmA: Int32Array,
+  rmB: Int32Array,
+  flowX: Float32Array,
+  flowY: Float32Array,
+  W: number,
+  H: number,
+  nA: number,
+  nB: number
+): Int32Array {
+  const overlap = new Int32Array(nA * nB);
+  const W4 = (W + 3) >> 2;
+  const H4 = (H + 3) >> 2;
+  for (let y = 0; y < H; y += 2) {
+    const y4 = y >> 2 >= H4 ? H4 - 1 : y >> 2;
+    for (let x = 0; x < W; x += 2) {
+      const r = rmA[y * W + x]!;
+      if (r <= 0 || r >= nA) continue;
+      const x4 = x >> 2 >= W4 ? W4 - 1 : x >> 2;
+      const idx4 = y4 * W4 + x4;
+      const tx = lroundf(Math.fround(x + Math.fround(flowX[idx4]! * 4.0)));
+      const ty = lroundf(Math.fround(y + Math.fround(flowY[idx4]! * 4.0)));
+      if (tx >= 0 && tx < W && ty >= 0 && ty < H) {
+        const s = rmB[ty * W + tx]!;
+        if (s >= 0 && s < nB) overlap[r * nB + s]!++;
+      }
+    }
+  }
+  return overlap;
+}

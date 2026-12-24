@@ -1,0 +1,247 @@
+from __future__ import annotations
+
+import io
+import json
+import math
+import re
+import zipfile
+from dataclasses import dataclass
+from xml.sax.saxutils import escape as xml_escape
+
+import numpy as np
+from PIL import Image
+
+from .core import PropagationResult, ShotGraphCache
+
+
+@dataclass(frozen=True)
+class Swatch:
+    id: int
+    name: str
+    hex: str
+
+
+def _hex_to_rgb(hex_str: str) -> tuple[int, int, int]:
+    s = hex_str.lstrip("#")
+    return (int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16))
+
+
+def _slug(s: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "_", s.lower()).strip("_") or "swatch"
+
+
+def _png_bytes(rgba: np.ndarray) -> bytes:
+    buf = io.BytesIO()
+    Image.fromarray(rgba, mode="RGBA").save(buf, format="PNG", optimize=True)
+    return buf.getvalue()
+
+
+def rasterize_flat_rgba(labels: np.ndarray, palette: list[Swatch]) -> np.ndarray:
+    H, W = labels.shape
+    out = np.zeros((H, W, 4), dtype=np.uint8)
+    for sw in palette:
+        m = labels == sw.id
+        if np.any(m):
+            r, g, b = _hex_to_rgb(sw.hex)
+            out[m, 0] = r
+            out[m, 1] = g
+            out[m, 2] = b
+            out[m, 3] = 255
+    return out
+
+
+def rasterize_composited_rgba(
+    labels: np.ndarray,
+    ink_alpha: np.ndarray,
+    palette: list[Swatch],
+    transparent_bg: bool = False,
+) -> np.ndarray:
+    H, W = labels.shape
+    flat = rasterize_flat_rgba(labels, palette)
+    out = np.zeros((H, W, 4), dtype=np.uint8)
+    fg = flat[:, :, 3] > 0
+    a = ink_alpha.astype(np.float32) / 255.0
+    inv = 1.0 - a
+
+    if np.any(fg):
+        for c in range(3):
+            out[fg, c] = np.clip(np.round(flat[fg, c].astype(np.float32) * inv[fg] + 18.0 * a[fg]), 0, 255).astype(np.uint8)
+        out[fg, 3] = 255
+
+    bg = ~fg
+    if np.any(bg):
+        if transparent_bg:
+            out[bg, 0] = 18
+            out[bg, 1] = 18
+            out[bg, 2] = 24
+            out[bg, 3] = ink_alpha[bg]
+        else:
+            v = np.clip(np.round(255.0 * inv[bg] + 18.0 * a[bg]), 0, 255).astype(np.uint8)
+            out[bg, 0] = v
+            out[bg, 1] = v
+            out[bg, 2] = v
+            out[bg, 3] = 255
+    return out
+
+
+def export_flat_png_sequence_zip(
+    cache: ShotGraphCache,
+    result: PropagationResult,
+    palette: list[Swatch],
+    include_composite: bool = False,
+) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_STORED) as zf:
+        for t in range(len(cache.frames)):
+            lbl = result.render_frame(t)
+            rgba = (
+                rasterize_composited_rgba(lbl, cache.frames[t].ink_alpha, palette, transparent_bg=True)
+                if include_composite
+                else rasterize_flat_rgba(lbl, palette)
+            )
+            zf.writestr(f"flat_{t + 1:04d}.png", _png_bytes(rgba))
+        meta = {
+            "width": cache.width,
+            "height": cache.height,
+            "frames": len(cache.frames),
+            "palette": [{"id": s.id, "name": s.name, "hex": s.hex} for s in palette],
+        }
+        zf.writestr("palette.json", json.dumps(meta, indent=2) + "\n")
+    return buf.getvalue()
+
+
+def export_color_mattes_zip(
+    cache: ShotGraphCache,
+    result: PropagationResult,
+    palette: list[Swatch],
+) -> bytes:
+    used = {int(v) for rl in result.region_labels for v in rl if int(v) > 0}
+    active = [sw for sw in palette if sw.id in used]
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_STORED) as zf:
+        for t in range(len(cache.frames)):
+            lbl = result.render_frame(t)
+            for sw in active:
+                rgba = np.zeros((cache.height, cache.width, 4), dtype=np.uint8)
+                m = lbl == sw.id
+                if np.any(m):
+                    rgba[m] = (255, 255, 255, 255)
+                zf.writestr(f"mattes/{sw.id}_{_slug(sw.name)}/matte_{t + 1:04d}.png", _png_bytes(rgba))
+        meta = {
+            "width": cache.width,
+            "height": cache.height,
+            "swatches": [{"id": s.id, "name": s.name, "hex": s.hex} for s in active],
+        }
+        zf.writestr("mattes/palette.json", json.dumps(meta, indent=2) + "\n")
+    return buf.getvalue()
+
+
+def export_layered_ora(
+    cache: ShotGraphCache,
+    result: PropagationResult,
+    palette: list[Swatch],
+    frame_idx: int = 0,
+) -> bytes:
+    t = max(0, min(len(cache.frames) - 1, frame_idx))
+    W, H = cache.width, cache.height
+    lbl = result.render_frame(t)
+    ink = cache.frames[t].ink_alpha
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_STORED) as zf:
+        zf.writestr("mimetype", b"image/openraster")
+
+        line_rgba = np.zeros((H, W, 4), dtype=np.uint8)
+        line_rgba[:, :, 0] = 18
+        line_rgba[:, :, 1] = 18
+        line_rgba[:, :, 2] = 24
+        line_rgba[:, :, 3] = ink
+        zf.writestr("data/lineart.png", _png_bytes(line_rgba))
+
+        layers_xml = [
+            '    <layer name="Line Art" src="data/lineart.png" x="0" y="0" opacity="1.0" visibility="visible" composite-op="svg:src-over" />'
+        ]
+        used = {int(v) for v in np.unique(lbl) if int(v) > 0}
+        for sw in palette:
+            if sw.id not in used:
+                continue
+            r, g, b = _hex_to_rgb(sw.hex)
+            rgba = np.zeros((H, W, 4), dtype=np.uint8)
+            m = lbl == sw.id
+            rgba[m] = (r, g, b, 255)
+            path = f"data/color_{sw.id}_{_slug(sw.name)}.png"
+            zf.writestr(path, _png_bytes(rgba))
+            layers_xml.append(
+                f'    <layer name="{xml_escape(sw.name)}" src="{path}" x="0" y="0" opacity="1.0" visibility="visible" composite-op="svg:src-over" />'
+            )
+
+        stack_xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            f'<image version="0.0.3" w="{W}" h="{H}" xres="72" yres="72">\n'
+            "  <stack>\n"
+            + "\n".join(layers_xml)
+            + "\n  </stack>\n</image>\n"
+        )
+        zf.writestr("stack.xml", stack_xml.encode("utf-8"))
+
+        merged = rasterize_composited_rgba(lbl, ink, palette, transparent_bg=False)
+        zf.writestr("mergedimage.png", _png_bytes(merged))
+
+        thumb_img = Image.fromarray(merged, mode="RGBA")
+        thumb_img.thumbnail((256, 256), Image.Resampling.BILINEAR)
+        tbuf = io.BytesIO()
+        thumb_img.save(tbuf, format="PNG", optimize=True)
+        zf.writestr("Thumbnails/thumbnail.png", tbuf.getvalue())
+
+    return buf.getvalue()
+
+
+def export_spritesheet_zip(
+    cache: ShotGraphCache,
+    result: PropagationResult,
+    palette: list[Swatch],
+    fps: int = 12,
+) -> bytes:
+    T = len(cache.frames)
+    W, H = cache.width, cache.height
+    cols = min(T, max(1, math.ceil(math.sqrt(T))))
+    rows = math.ceil(T / cols)
+    sheet = np.zeros((rows * H, cols * W, 4), dtype=np.uint8)
+
+    frame_meta = []
+    for t in range(T):
+        c, r = t % cols, t // cols
+        lbl = result.render_frame(t)
+        rgba = rasterize_composited_rgba(lbl, cache.frames[t].ink_alpha, palette, transparent_bg=True)
+        sheet[r * H : (r + 1) * H, c * W : (c + 1) * W] = rgba
+        confs = result.region_conf[t]
+        regs = cache.frames[t].regions
+        sig = [float(confs[r]) for r in range(1, len(confs)) if regs[r].area >= 300]
+        min_c = min(sig) if sig else 1.0
+        frame_meta.append({
+            "frame": t,
+            "x": c * W,
+            "y": r * H,
+            "w": W,
+            "h": H,
+            "nRegions": cache.frames[t].n_regions,
+            "minConfidence": round(min_c, 4),
+        })
+
+    manifest = {
+        "schema": "cel-fill-spritesheet/v1",
+        "sheetWidth": cols * W,
+        "sheetHeight": rows * H,
+        "frameWidth": W,
+        "frameHeight": H,
+        "columns": cols,
+        "rows": rows,
+        "fps": fps,
+        "palette": [{"id": s.id, "name": s.name, "hex": s.hex} for s in palette],
+        "frames": frame_meta,
+    }
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_STORED) as zf:
+        zf.writestr("spritesheet.png", _png_bytes(sheet))
+        zf.writestr("manifest.json", json.dumps(manifest, indent=2) + "\n")
+    return buf.getvalue()
