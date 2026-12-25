@@ -8,7 +8,7 @@ var __rewriteRelativeImportExtension = (this && this.__rewriteRelativeImportExte
     }
     return path;
 };
-import { computeCoarseFlow as tsComputeCoarseFlow, extractInk as tsExtractInk, regionStatsAndRag as tsRegionStatsAndRag, segmentFrame as tsSegmentFrame, warpedOverlap as tsWarpedOverlap, } from "./pixel.js";
+import { computeCelShadowTs as tsComputeCelShadow, computeCoarseFlow as tsComputeCoarseFlow, extractInk as tsExtractInk, regionStatsAndRag as tsRegionStatsAndRag, segmentFrame as tsSegmentFrame, warpedOverlap as tsWarpedOverlap, } from "./pixel.js";
 export const pureTsBackend = {
     name: "ts",
     extractInk: tsExtractInk,
@@ -16,6 +16,7 @@ export const pureTsBackend = {
     computeCoarseFlow: tsComputeCoarseFlow,
     regionStatsAndRag: tsRegionStatsAndRag,
     warpedOverlap: tsWarpedOverlap,
+    computeCelShadow: tsComputeCelShadow,
 };
 const MAX_REGIONS_MATRIX = 4096;
 function assertMatrixBound(nA, nB, label) {
@@ -43,17 +44,26 @@ function createWasmBackend(ex) {
                 ex.cf_wasm_reset(mark);
             }
         },
-        segmentFrame(isInk, inkAlpha, W, H, maxGapPx = 8, sliverMaxArea = 24) {
+        segmentFrame(isInk, inkAlpha, W, H, maxGapPx = 8, sliverMaxArea = 24, userBarrier = null) {
+            if (W <= 0 || H <= 0) {
+                return { regionMap: new Int32Array(0), edtSqOut: new Int32Array(0), nRegions: 1 };
+            }
             const N = W * H;
+            if (userBarrier != null && userBarrier.length !== N) {
+                throw new RangeError(`userBarrier length (${userBarrier.length}) does not match frame (${N})`);
+            }
             const mark = ex.cf_wasm_mark();
             try {
                 const pInk = ex.cf_wasm_alloc(N);
                 const pAlpha = ex.cf_wasm_alloc(N);
+                const pBar = userBarrier != null ? ex.cf_wasm_alloc(N) : 0;
                 const pRm = ex.cf_wasm_alloc(N * 4);
                 const pEdt = ex.cf_wasm_alloc(N * 4);
                 new Uint8Array(ex.memory.buffer, pInk, N).set(isInk);
                 new Uint8Array(ex.memory.buffer, pAlpha, N).set(inkAlpha);
-                const nRegions = ex.cf_segment_frame(pInk, pAlpha, pRm, pEdt, W, H, maxGapPx, sliverMaxArea);
+                if (pBar && userBarrier)
+                    new Uint8Array(ex.memory.buffer, pBar, N).set(userBarrier);
+                const nRegions = ex.cf_segment_frame_barrier(pInk, pAlpha, pBar, pRm, pEdt, W, H, maxGapPx, sliverMaxArea);
                 const regionMap = new Int32Array(ex.memory.buffer, pRm, N).slice();
                 const edtSqOut = new Int32Array(ex.memory.buffer, pEdt, N).slice();
                 return { regionMap, edtSqOut, nRegions };
@@ -127,6 +137,22 @@ function createWasmBackend(ex) {
                 new Float32Array(ex.memory.buffer, pFy, N4).set(flowY);
                 ex.cf_warped_overlap(pA, pB, pFx, pFy, W, H, nA, nB, pOv);
                 return new Int32Array(ex.memory.buffer, pOv, nA * nB).slice();
+            }
+            finally {
+                ex.cf_wasm_reset(mark);
+            }
+        },
+        computeCelShadow(labels, W, H, lightX = -0.70710678, lightY = -0.70710678, widthPx = 12.0, softness = 0.15) {
+            const N = W * H;
+            if (W <= 0 || H <= 0 || labels.length < N)
+                return new Uint8Array(0);
+            const mark = ex.cf_wasm_mark();
+            try {
+                const pLbl = ex.cf_wasm_alloc(N * 4);
+                const pOut = ex.cf_wasm_alloc(N);
+                new Int32Array(ex.memory.buffer, pLbl, N).set(labels.subarray(0, N));
+                ex.cf_compute_cel_shadow(pLbl, W, H, lightX, lightY, widthPx, softness, pOut);
+                return new Uint8Array(ex.memory.buffer, pOut, N).slice();
             }
             finally {
                 ex.cf_wasm_reset(mark);

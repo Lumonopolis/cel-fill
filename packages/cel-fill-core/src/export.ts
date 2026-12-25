@@ -1,14 +1,26 @@
 // Zero-dependency browser & Node exporters for cel-fill:
 // PNG encoder (Web CompressionStream deflate + stored fallback), PKZIP writer,
+// PackBits-RLE layered Adobe Photoshop (.psd v1) writer (0-diff Python <-> TS),
 // transparent flat PNG sequence ZIP, per-color alpha-matte ZIP, OpenRaster (.ora),
 // and animated spritesheet + JSON manifest.
 
-import type { PropagationResult, ShotGraphCache } from "./graph.ts";
+import { computeCelShadow, type PropagationResult, type ShotGraphCache } from "./graph.ts";
 
 export interface Swatch {
   id: number;
   name: string;
   hex: string;
+}
+
+export interface CelShadowOptions {
+  enabled: boolean;
+  lightX?: number;
+  lightY?: number;
+  widthPx?: number;
+  softness?: number;
+  opacity?: number;
+  tintHex?: string;
+  backend?: "auto" | "wasm" | "ts";
 }
 
 export interface ZipEntry {
@@ -44,11 +56,47 @@ function adler32(data: Uint8Array): number {
   return ((b << 16) | a) >>> 0;
 }
 
+function writeU16BE(buf: Uint8Array, off: number, val: number): void {
+  buf[off] = (val >>> 8) & 0xff;
+  buf[off + 1] = val & 0xff;
+}
+
+function writeI16BE(buf: Uint8Array, off: number, val: number): void {
+  const v = val & 0xffff;
+  buf[off] = (v >>> 8) & 0xff;
+  buf[off + 1] = v & 0xff;
+}
+
 function writeU32BE(buf: Uint8Array, off: number, val: number): void {
   buf[off] = (val >>> 24) & 0xff;
   buf[off + 1] = (val >>> 16) & 0xff;
   buf[off + 2] = (val >>> 8) & 0xff;
   buf[off + 3] = val & 0xff;
+}
+
+function writeI32BE(buf: Uint8Array, off: number, val: number): void {
+  buf[off] = (val >>> 24) & 0xff;
+  buf[off + 1] = (val >>> 16) & 0xff;
+  buf[off + 2] = (val >>> 8) & 0xff;
+  buf[off + 3] = val & 0xff;
+}
+
+function concatBytes(parts: Uint8Array[]): Uint8Array {
+  let total = 0;
+  for (const p of parts) total += p.byteLength;
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const p of parts) {
+    out.set(p, off);
+    off += p.byteLength;
+  }
+  return out;
+}
+
+function asciiBytes(s: string): Uint8Array {
+  const out = new Uint8Array(s.length);
+  for (let i = 0; i < s.length; i++) out[i] = s.charCodeAt(i) & 0x7f;
+  return out;
 }
 
 function writeU16LE(buf: Uint8Array, off: number, val: number): void {
@@ -273,7 +321,18 @@ function slugify(s: string): string {
 }
 
 function xmlEscape(s: string): string {
-  return s.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  return s
+    .replace(/&/g, "&amp;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&apos;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
+function clampOpacity(val: number | undefined, def = 0.42): number {
+  const v = val === undefined ? def : val;
+  if (!Number.isFinite(v)) return 0.0;
+  return v < 0.0 ? 0.0 : v > 1.0 ? 1.0 : v;
 }
 
 export function rasterizeFlatRgba(
@@ -296,63 +355,486 @@ export function rasterizeFlatRgba(
   return rgba;
 }
 
+export function rasterizeShadowLayerRgba(
+  shadowAlpha: Uint8Array,
+  tintHex = "#584c7a"
+): Uint8Array {
+  const n = shadowAlpha.length;
+  const rgba = new Uint8Array(n * 4);
+  const [tr, tg, tb] = hexToRgb(tintHex);
+  for (let i = 0; i < n; i++) {
+    const sa = shadowAlpha[i]!;
+    if (sa === 0) continue;
+    const off = i * 4;
+    rgba[off] = tr;
+    rgba[off + 1] = tg;
+    rgba[off + 2] = tb;
+    rgba[off + 3] = sa;
+  }
+  return rgba;
+}
+
 export function rasterizeCompositedRgba(
   labels: Int32Array,
   inkAlpha: Uint8Array,
   palLookup: Map<number, [number, number, number]>,
-  transparentBg: boolean
+  transparentBg: boolean,
+  shadowAlpha?: Uint8Array | null,
+  shadowTintHex = "#584c7a",
+  shadowOpacity = 0.42
 ): Uint8Array {
   const n = labels.length;
   const rgba = new Uint8Array(n * 4);
+  const op = clampOpacity(shadowOpacity);
+  const useShadow = shadowAlpha != null && shadowAlpha.length >= n && op > 0.0;
+  const [tr, tg, tb] = useShadow ? hexToRgb(shadowTintHex) : [0, 0, 0];
+
   for (let i = 0; i < n; i++) {
     const lbl = labels[i]!;
     const ia = inkAlpha[i]!;
     const off = i * 4;
     const rgb = lbl > 0 ? palLookup.get(lbl) : undefined;
     if (rgb) {
+      let fr = rgb[0];
+      let fg = rgb[1];
+      let fb = rgb[2];
+      if (useShadow) {
+        const sa = shadowAlpha![i]!;
+        if (sa > 0) {
+          const m = (sa / 255.0) * op;
+          const invM = 1.0 - m;
+          fr = fr * invM + ((fr * tr) / 255.0) * m;
+          fg = fg * invM + ((fg * tg) / 255.0) * m;
+          fb = fb * invM + ((fb * tb) / 255.0) * m;
+        }
+      }
       const a = ia / 255.0;
       const inv = 1.0 - a;
-      rgba[off] = Math.round(rgb[0] * inv + 18 * a);
-      rgba[off + 1] = Math.round(rgb[1] * inv + 18 * a);
-      rgba[off + 2] = Math.round(rgb[2] * inv + 18 * a);
+      const rr = Math.floor(fr * inv + 18.0 * a + 0.5);
+      const gg = Math.floor(fg * inv + 18.0 * a + 0.5);
+      const bb = Math.floor(fb * inv + 18.0 * a + 0.5);
+      rgba[off] = rr < 0 ? 0 : rr > 255 ? 255 : rr;
+      rgba[off + 1] = gg < 0 ? 0 : gg > 255 ? 255 : gg;
+      rgba[off + 2] = bb < 0 ? 0 : bb > 255 ? 255 : bb;
       rgba[off + 3] = 255;
     } else if (transparentBg) {
-      rgba[off] = 18;
-      rgba[off + 1] = 18;
-      rgba[off + 2] = 24;
-      rgba[off + 3] = ia;
+      if (ia > 0) {
+        rgba[off] = 18;
+        rgba[off + 1] = 18;
+        rgba[off + 2] = 24;
+        rgba[off + 3] = ia;
+      }
     } else {
       const a = ia / 255.0;
       const inv = 1.0 - a;
-      rgba[off] = Math.round(255 * inv + 18 * a);
-      rgba[off + 1] = Math.round(255 * inv + 18 * a);
-      rgba[off + 2] = Math.round(255 * inv + 18 * a);
+      const v = Math.floor(255.0 * inv + 18.0 * a + 0.5);
+      const vc = v < 0 ? 0 : v > 255 ? 255 : v;
+      rgba[off] = vc;
+      rgba[off + 1] = vc;
+      rgba[off + 2] = vc;
       rgba[off + 3] = 255;
     }
   }
   return rgba;
 }
 
+function maybeShadowAlpha(
+  labels: Int32Array,
+  W: number,
+  H: number,
+  celShadow?: CelShadowOptions | null
+): Uint8Array | null {
+  if (!celShadow || !celShadow.enabled) return null;
+  return computeCelShadow(labels, W, H, {
+    lightX: celShadow.lightX ?? -0.70710678,
+    lightY: celShadow.lightY ?? -0.70710678,
+    widthPx: celShadow.widthPx ?? 12.0,
+    softness: celShadow.softness ?? 0.15,
+    backend: celShadow.backend ?? "auto",
+  });
+}
+
+function packbitsEncodeRow(row: Uint8Array, start: number, len: number): Uint8Array {
+  const out: number[] = [];
+  let i = 0;
+  while (i < len) {
+    const b0 = row[start + i]!;
+    let runLen = 1;
+    while (i + runLen < len && runLen < 128 && row[start + i + runLen] === b0) {
+      runLen++;
+    }
+    if (runLen >= 3) {
+      out.push((257 - runLen) & 0xff);
+      out.push(b0);
+      i += runLen;
+    } else {
+      const litStart = i;
+      let litLen = 0;
+      while (i < len && litLen < 128) {
+        if (
+          i + 2 < len &&
+          row[start + i] === row[start + i + 1] &&
+          row[start + i] === row[start + i + 2]
+        ) {
+          break;
+        }
+        i++;
+        litLen++;
+      }
+      out.push(litLen - 1);
+      for (let k = 0; k < litLen; k++) out.push(row[start + litStart + k]!);
+    }
+  }
+  return Uint8Array.from(out);
+}
+
+function psdPascalNamePadded4(name: string): Uint8Array {
+  // Iterate Unicode code points (matching Python `for ch in name`) so non-BMP emoji emit identical '?' bytes!
+  const bytes: number[] = [];
+  for (const ch of name) {
+    if (bytes.length >= 255) break;
+    const cp = ch.codePointAt(0)!;
+    bytes.push(cp < 128 ? cp : 63);
+  }
+  const len = bytes.length;
+  const rawLen = 1 + len;
+  const pad = (4 - (rawLen % 4)) % 4;
+  const out = new Uint8Array(rawLen + pad);
+  out[0] = len;
+  for (let i = 0; i < len; i++) out[1 + i] = bytes[i]!;
+  return out;
+}
+
+function psdLuniBlock(name: string): Uint8Array {
+  const cu = name.length;
+  const rawPayloadLen = 4 + cu * 2;
+  const pad = (4 - (rawPayloadLen % 4)) % 4;
+  const payloadLen = rawPayloadLen + pad;
+  const out = new Uint8Array(12 + payloadLen);
+  out.set(asciiBytes("8BIMluni"), 0);
+  writeU32BE(out, 8, payloadLen);
+  writeU32BE(out, 12, cu);
+  for (let i = 0; i < cu; i++) {
+    writeU16BE(out, 16 + i * 2, name.charCodeAt(i));
+  }
+  return out;
+}
+
+function psdEncodeMaskedLayerChannels(
+  W: number,
+  H: number,
+  getAlpha: (idx: number) => number,
+  rgb: [number, number, number]
+): { rect: [number, number, number, number]; chDatas: Uint8Array[] } {
+  let minX = W;
+  let minY = H;
+  let maxX = -1;
+  let maxY = -1;
+  for (let y = 0; y < H; y++) {
+    const rowOff = y * W;
+    for (let x = 0; x < W; x++) {
+      if (getAlpha(rowOff + x) > 0) {
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      }
+    }
+  }
+  if (maxX < minX) {
+    return {
+      rect: [0, 0, 0, 0],
+      chDatas: [
+        new Uint8Array([0, 0]),
+        new Uint8Array([0, 0]),
+        new Uint8Array([0, 0]),
+        new Uint8Array([0, 0]),
+      ],
+    };
+  }
+  const top = minY;
+  const left = minX;
+  const bottom = maxY + 1;
+  const right = maxX + 1;
+  const bw = right - left;
+  const bh = bottom - top;
+  const rowBuf = new Uint8Array(bw);
+  const hdr = new Uint8Array(2);
+  writeU16BE(hdr, 0, 1);
+
+  const encodePlane = (chVal: number | null): Uint8Array => {
+    const lengths = new Uint8Array(bh * 2);
+    const chunks: Uint8Array[] = [];
+    for (let y = 0; y < bh; y++) {
+      const rowOff = (top + y) * W + left;
+      if (chVal === null) {
+        for (let x = 0; x < bw; x++) rowBuf[x] = getAlpha(rowOff + x);
+      } else {
+        for (let x = 0; x < bw; x++) rowBuf[x] = getAlpha(rowOff + x) > 0 ? chVal : 0;
+      }
+      const enc = packbitsEncodeRow(rowBuf, 0, bw);
+      chunks.push(enc);
+      writeU16BE(lengths, y * 2, enc.byteLength);
+    }
+    return concatBytes([hdr, lengths, ...chunks]);
+  };
+
+  return {
+    rect: [top, left, bottom, right],
+    chDatas: [encodePlane(null), encodePlane(rgb[0]), encodePlane(rgb[1]), encodePlane(rgb[2])],
+  };
+}
+
+/**
+ * Zero-dependency PackBits-RLE layered Adobe Photoshop (.psd v1) writer.
+ * Streams one layer at a time (zero per-layer RGBA frame allocations).
+ * Byte-for-byte identical to Python export_layered_psd().
+ */
+export function exportLayeredPsd(
+  cache: ShotGraphCache,
+  result: PropagationResult,
+  palette: Swatch[],
+  frameIdx = 0,
+  celShadow?: CelShadowOptions | null
+): Uint8Array {
+  const t = Math.max(0, Math.min(cache.frames.length - 1, frameIdx));
+  const W = cache.width;
+  const H = cache.height;
+  if (W <= 0 || H <= 0 || W > 30000 || H > 30000) {
+    throw new RangeError(`PSD v1 dimensions must be within 1..30000, got ${W}x${H}`);
+  }
+  const N = W * H;
+  const pal = buildPaletteLookup(palette);
+  const labels = result.renderFrame(t);
+  const inkAlpha = cache.frames[t]!.inkAlpha;
+  const shadowAlpha = maybeShadowAlpha(labels, W, H, celShadow);
+
+  interface PsdLayerSpec {
+    name: string;
+    getAlpha: (idx: number) => number;
+    rgb: [number, number, number];
+    blendKey: string;
+    opacity: number;
+  }
+
+  const usedIds = new Set<number>();
+  for (let i = 0; i < N; i++) {
+    if (labels[i]! > 0) usedIds.add(labels[i]!);
+  }
+  const activeSwatches = palette.filter((sw) => usedIds.has(sw.id));
+
+  // Bottom-to-top layer stack (Photoshop displays last record at top)
+  const layers: PsdLayerSpec[] = [];
+  for (let si = activeSwatches.length - 1; si >= 0; si--) {
+    const sw = activeSwatches[si]!;
+    const swId = sw.id;
+    layers.push({
+      name: sw.name,
+      getAlpha: (idx) => (labels[idx] === swId ? 255 : 0),
+      rgb: pal.get(swId)!,
+      blendKey: "norm",
+      opacity: 255,
+    });
+  }
+
+  if (shadowAlpha && celShadow) {
+    const opNorm = clampOpacity(celShadow.opacity, 0.42);
+    const shOp = Math.min(255, Math.max(0, Math.floor(opNorm * 255.0 + 0.5)));
+    layers.push({
+      name: "Cel Shadows",
+      getAlpha: (idx) => shadowAlpha[idx]!,
+      rgb: hexToRgb(celShadow.tintHex ?? "#584c7a"),
+      blendKey: "mul ",
+      opacity: shOp,
+    });
+  }
+
+  layers.push({
+    name: "Line Art",
+    getAlpha: (idx) => inkAlpha[idx]!,
+    rgb: [18, 18, 24],
+    blendKey: "norm",
+    opacity: 255,
+  });
+
+  if (layers.length > 32767) {
+    throw new RangeError(`PSD v1 layer count (${layers.length}) exceeds int16 maximum (32767)`);
+  }
+
+  const chanIds = [-1, 0, 1, 2];
+  const recordParts: Uint8Array[] = [];
+  const channelParts: Uint8Array[] = [];
+
+  for (const lyr of layers) {
+    const { rect, chDatas } = psdEncodeMaskedLayerChannels(W, H, lyr.getAlpha, lyr.rgb);
+    const [top, left, bottom, right] = rect;
+
+    const maskAndRange = new Uint8Array(8);
+    const pascal = psdPascalNamePadded4(lyr.name);
+    const luni = psdLuniBlock(lyr.name);
+    const extra = concatBytes([maskAndRange, pascal, luni]);
+
+    const recHead = new Uint8Array(18 + 24 + 12 + 4);
+    writeI32BE(recHead, 0, top);
+    writeI32BE(recHead, 4, left);
+    writeI32BE(recHead, 8, bottom);
+    writeI32BE(recHead, 12, right);
+    writeU16BE(recHead, 16, 4);
+    for (let c = 0; c < 4; c++) {
+      writeI16BE(recHead, 18 + c * 6, chanIds[c]!);
+      writeU32BE(recHead, 18 + c * 6 + 2, chDatas[c]!.byteLength);
+    }
+    recHead.set(asciiBytes("8BIM"), 42);
+    recHead.set(asciiBytes(lyr.blendKey), 46);
+    recHead[50] = lyr.opacity & 0xff;
+    recHead[51] = 0;
+    recHead[52] = 0;
+    recHead[53] = 0;
+    writeU32BE(recHead, 54, extra.byteLength);
+
+    recordParts.push(recHead, extra);
+    for (const cd of chDatas) channelParts.push(cd);
+  }
+
+  const countBuf = new Uint8Array(2);
+  writeI16BE(countBuf, 0, -layers.length);
+  const rawLayerInfo = concatBytes([countBuf, ...recordParts, ...channelParts]);
+  const layerInfoBody =
+    rawLayerInfo.byteLength % 2 === 1 ? concatBytes([rawLayerInfo, new Uint8Array([0])]) : rawLayerInfo;
+
+  const layerInfoLenBuf = new Uint8Array(4);
+  writeU32BE(layerInfoLenBuf, 0, layerInfoBody.byteLength);
+  const globalMaskBuf = new Uint8Array(4);
+  const layerAndMask = concatBytes([layerInfoLenBuf, layerInfoBody, globalMaskBuf]);
+  const layerAndMaskLenBuf = new Uint8Array(4);
+  writeU32BE(layerAndMaskLenBuf, 0, layerAndMask.byteLength);
+
+  // Merged Composite RGBA (PackBits-RLE, planar R, G, B, A)
+  const merged = rasterizeCompositedRgba(
+    labels,
+    inkAlpha,
+    pal,
+    true,
+    shadowAlpha,
+    celShadow?.tintHex ?? "#584c7a",
+    celShadow?.opacity ?? 0.42
+  );
+  const mergedRowBuf = new Uint8Array(W);
+  const mergedLengths = new Uint8Array(4 * H * 2);
+  const mergedChunks: Uint8Array[] = [];
+  let rowIdx = 0;
+  for (let c = 0; c < 4; c++) {
+    for (let y = 0; y < H; y++) {
+      const base = y * W * 4 + c;
+      for (let x = 0; x < W; x++) mergedRowBuf[x] = merged[base + x * 4]!;
+      const enc = packbitsEncodeRow(mergedRowBuf, 0, W);
+      mergedChunks.push(enc);
+      writeU16BE(mergedLengths, rowIdx * 2, enc.byteLength);
+      rowIdx++;
+    }
+  }
+  const compHdr = new Uint8Array(2);
+  writeU16BE(compHdr, 0, 1);
+  const imageData = concatBytes([compHdr, mergedLengths, ...mergedChunks]);
+
+  // Header (26 bytes)
+  const header = new Uint8Array(26);
+  header.set(asciiBytes("8BPS"), 0);
+  writeU16BE(header, 4, 1);
+  writeU16BE(header, 12, 4); // RGBA
+  writeU32BE(header, 14, H);
+  writeU32BE(header, 18, W);
+  writeU16BE(header, 22, 8);
+  writeU16BE(header, 24, 3); // RGB
+
+  const colorMode = new Uint8Array(4);
+
+  // Image Resources (72 DPI 0x03ED)
+  const resBlock = new Uint8Array(28);
+  resBlock.set(asciiBytes("8BIM"), 0);
+  writeU16BE(resBlock, 4, 0x03ed);
+  resBlock[6] = 0;
+  resBlock[7] = 0;
+  writeU32BE(resBlock, 8, 16);
+  writeU32BE(resBlock, 12, 72 << 16);
+  writeU16BE(resBlock, 16, 1);
+  writeU16BE(resBlock, 18, 1);
+  writeU32BE(resBlock, 20, 72 << 16);
+  writeU16BE(resBlock, 24, 1);
+  writeU16BE(resBlock, 26, 1);
+  const resLen = new Uint8Array(4);
+  writeU32BE(resLen, 0, resBlock.byteLength);
+
+  return concatBytes([header, colorMode, resLen, resBlock, layerAndMaskLenBuf, layerAndMask, imageData]);
+}
+
+export function exportPsdSequenceZip(
+  cache: ShotGraphCache,
+  result: PropagationResult,
+  palette: Swatch[],
+  celShadow?: CelShadowOptions | null
+): Uint8Array {
+  const entries: ZipEntry[] = [];
+  for (let t = 0; t < cache.frames.length; t++) {
+    const psd = exportLayeredPsd(cache, result, palette, t, celShadow);
+    entries.push({ name: `frame_${pad4(t + 1)}.psd`, data: psd });
+  }
+  const meta: Record<string, unknown> = {
+    width: cache.width,
+    height: cache.height,
+    frames: cache.frames.length,
+    format: "psd",
+    palette,
+  };
+  if (celShadow?.enabled) {
+    meta.celShadow = {
+      lightX: celShadow.lightX ?? -0.70710678,
+      lightY: celShadow.lightY ?? -0.70710678,
+      widthPx: celShadow.widthPx ?? 12.0,
+      softness: celShadow.softness ?? 0.15,
+      opacity: celShadow.opacity ?? 0.42,
+      tintHex: celShadow.tintHex ?? "#584c7a",
+    };
+  }
+  entries.push({ name: "palette.json", data: UTF8_ENC.encode(JSON.stringify(meta, null, 2) + "\n") });
+  return buildZip(entries);
+}
+
 export async function exportFlatPngSequenceZip(
   cache: ShotGraphCache,
   result: PropagationResult,
   palette: Swatch[],
-  includeComposite = false
+  includeComposite = false,
+  celShadow?: CelShadowOptions | null
 ): Promise<Uint8Array> {
   const pal = buildPaletteLookup(palette);
   const entries: ZipEntry[] = [];
   for (let t = 0; t < cache.frames.length; t++) {
     const labels = result.renderFrame(t);
+    const sh = maybeShadowAlpha(labels, cache.width, cache.height, celShadow);
     const rgba = includeComposite
-      ? rasterizeCompositedRgba(labels, cache.frames[t]!.inkAlpha, pal, true)
+      ? rasterizeCompositedRgba(
+          labels,
+          cache.frames[t]!.inkAlpha,
+          pal,
+          true,
+          sh,
+          celShadow?.tintHex ?? "#584c7a",
+          celShadow?.opacity ?? 0.42
+        )
       : rasterizeFlatRgba(labels, pal);
     const png = await encodePngRgba(rgba, cache.width, cache.height);
     entries.push({ name: `flat_${pad4(t + 1)}.png`, data: png });
+    if (sh && celShadow) {
+      const shRgba = rasterizeShadowLayerRgba(sh, celShadow.tintHex ?? "#584c7a");
+      entries.push({ name: `shadows/shadow_${pad4(t + 1)}.png`, data: await encodePngRgba(shRgba, cache.width, cache.height) });
+    }
   }
   const meta = {
     width: cache.width,
     height: cache.height,
     frames: cache.frames.length,
+    celShadowEnabled: Boolean(celShadow?.enabled),
     palette,
   };
   entries.push({ name: "palette.json", data: UTF8_ENC.encode(JSON.stringify(meta, null, 2) + "\n") });
@@ -430,7 +912,8 @@ export async function exportLayeredOra(
   cache: ShotGraphCache,
   result: PropagationResult,
   palette: Swatch[],
-  frameIdx = 0
+  frameIdx = 0,
+  celShadow?: CelShadowOptions | null
 ): Promise<Uint8Array> {
   const t = Math.max(0, Math.min(cache.frames.length - 1, frameIdx));
   const W = cache.width;
@@ -439,6 +922,7 @@ export async function exportLayeredOra(
   const pal = buildPaletteLookup(palette);
   const labels = result.renderFrame(t);
   const inkAlpha = cache.frames[t]!.inkAlpha;
+  const sh = maybeShadowAlpha(labels, W, H, celShadow);
 
   const entries: ZipEntry[] = [
     // OpenRaster spec: entry 0 MUST be uncompressed 'mimetype'
@@ -459,6 +943,15 @@ export async function exportLayeredOra(
   const layerXml: string[] = [
     '    <layer name="Line Art" src="data/lineart.png" x="0" y="0" opacity="1.0" visibility="visible" composite-op="svg:src-over" />',
   ];
+
+  if (sh && celShadow) {
+    const shRgba = rasterizeShadowLayerRgba(sh, celShadow.tintHex ?? "#584c7a");
+    entries.push({ name: "data/cel_shadows.png", data: await encodePngRgba(shRgba, W, H) });
+    const shOp = clampOpacity(celShadow.opacity, 0.42);
+    layerXml.push(
+      `    <layer name="Cel Shadows" src="data/cel_shadows.png" x="0" y="0" opacity="${shOp.toFixed(3)}" visibility="visible" composite-op="svg:multiply" />`
+    );
+  }
 
   const usedIds = new Set<number>();
   for (let i = 0; i < N; i++) {
@@ -495,7 +988,15 @@ export async function exportLayeredOra(
   ].join("\n");
   entries.push({ name: "stack.xml", data: UTF8_ENC.encode(stackXml) });
 
-  const mergedRgba = rasterizeCompositedRgba(labels, inkAlpha, pal, false);
+  const mergedRgba = rasterizeCompositedRgba(
+    labels,
+    inkAlpha,
+    pal,
+    false,
+    sh,
+    celShadow?.tintHex ?? "#584c7a",
+    celShadow?.opacity ?? 0.42
+  );
   entries.push({ name: "mergedimage.png", data: await encodePngRgba(mergedRgba, W, H) });
 
   const thumb = downsampleRgba(mergedRgba, W, H, 256);
@@ -508,7 +1009,8 @@ export async function exportSpritesheetBundle(
   cache: ShotGraphCache,
   result: PropagationResult,
   palette: Swatch[],
-  fps = 12
+  fps = 12,
+  celShadow?: CelShadowOptions | null
 ): Promise<{ sheetPng: Uint8Array; manifestJson: string; zipBytes: Uint8Array }> {
   const T = cache.frames.length;
   const W = cache.width;
@@ -527,7 +1029,16 @@ export async function exportSpritesheetBundle(
     const ox = col * W;
     const oy = row * H;
     const labels = result.renderFrame(t);
-    const frameRgba = rasterizeCompositedRgba(labels, cache.frames[t]!.inkAlpha, pal, true);
+    const sh = maybeShadowAlpha(labels, W, H, celShadow);
+    const frameRgba = rasterizeCompositedRgba(
+      labels,
+      cache.frames[t]!.inkAlpha,
+      pal,
+      true,
+      sh,
+      celShadow?.tintHex ?? "#584c7a",
+      celShadow?.opacity ?? 0.42
+    );
     for (let y = 0; y < H; y++) {
       const srcOff = y * W * 4;
       const dstOff = ((oy + y) * sheetW + ox) * 4;
@@ -560,6 +1071,7 @@ export async function exportSpritesheetBundle(
     columns: cols,
     rows,
     fps,
+    celShadowEnabled: Boolean(celShadow?.enabled),
     palette,
     frames: frameMeta,
   };

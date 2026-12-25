@@ -77,6 +77,7 @@ static void *realloc(void *old_p, size_t new_n) {
 static void free(void *p) { (void)p; }
 static int abs(int x) { return x < 0 ? -x : x; }
 static float sqrtf(float x) { return __builtin_sqrtf(x); }
+static float floorf(float x) { return __builtin_floorf(x); }
 static long lroundf(float x) {
     return (x >= 0.0f) ? (long)__builtin_floorf(x + 0.5f) : -(long)__builtin_floorf(-x + 0.5f);
 }
@@ -85,6 +86,18 @@ static long lroundf(float x) {
 #include <string.h>
 #include <math.h>
 #endif
+
+static inline int cf_isfinitef(float x) { return (x - x) == 0.0f; }
+static inline int cf_dims_ok(int W, int H) {
+    return W > 0 && H > 0 && W <= 30000 && H <= 30000 && ((int64_t)W * (int64_t)H) <= 67108864LL;
+}
+static inline float cf_cleanf(float x, float def, float lo, float hi) {
+    if (!cf_isfinitef(x)) return def;
+    return x < lo ? lo : (x > hi ? hi : x);
+}
+static inline float cf_clampf(float x, float lo, float hi) {
+    return x < lo ? lo : (x > hi ? hi : x);
+}
 
 #define INF_DIST 1073741823
 
@@ -126,10 +139,21 @@ static void edt_1d_int(const int32_t *f, int32_t *d, int32_t *v, double *z, int 
 }
 
 void cf_edt_sq(const uint8_t *wall, int32_t *edt_sq, int W, int H) {
+    if (!wall || !edt_sq || !cf_dims_ok(W, H)) return;
+#ifdef __wasm__
+    uintptr_t saved_hp = cf_heap_ptr;
+#endif
     int max_dim = W > H ? W : H;
     int32_t *f = (int32_t *)malloc((size_t)max_dim * sizeof(int32_t));
     int32_t *d = (int32_t *)malloc((size_t)max_dim * sizeof(int32_t));
     int32_t *v = (int32_t *)malloc((size_t)max_dim * sizeof(int32_t));
+    if (!f || !d || !v) {
+        free(f); free(d); free(v);
+#ifdef __wasm__
+        cf_heap_ptr = saved_hp;
+#endif
+        return;
+    }
     double *z = (double *)malloc((size_t)(max_dim + 1) * sizeof(double));
     int32_t *tmp = (int32_t *)malloc((size_t)W * H * sizeof(int32_t));
 
@@ -150,6 +174,9 @@ void cf_edt_sq(const uint8_t *wall, int32_t *edt_sq, int W, int H) {
     }
 
     free(f); free(d); free(v); free(z); free(tmp);
+#ifdef __wasm__
+    cf_heap_ptr = saved_hp;
+#endif
 }
 
 static void apply_ridge_hysteresis(
@@ -224,6 +251,10 @@ void cf_extract_ink(
     int ink_threshold,
     int denoise_mode
 ) {
+    if (!gray || !ink_alpha || !is_ink || !cf_dims_ok(W, H)) return;
+#ifdef __wasm__
+    uintptr_t saved_hp = cf_heap_ptr;
+#endif
     int N = W * H;
     int use_denoise = (denoise_mode == 2) ? 1 : 0;
     if (denoise_mode == 1) {
@@ -254,6 +285,9 @@ void cf_extract_ink(
             is_ink[i] = (a >= ink_threshold) ? 1 : 0;
         }
         apply_ridge_hysteresis(ink_alpha, is_ink, W, H, ink_threshold);
+#ifdef __wasm__
+        cf_heap_ptr = saved_hp;
+#endif
         return;
     }
 
@@ -343,6 +377,9 @@ void cf_extract_ink(
 
     free(bg_grid); free(bg_sm); free(raw);
     apply_ridge_hysteresis(ink_alpha, is_ink, W, H, ink_threshold);
+#ifdef __wasm__
+    cf_heap_ptr = saved_hp;
+#endif
 }
 
 /* Fast active-list Zhang-Suen thinning: only visits live ink pixels (~3% of 1080p canvas -> 8x faster!). */
@@ -577,9 +614,10 @@ static int cf_bridge_gaps_internal(
     return bridges_drawn;
 }
 
-int cf_segment_frame(
+int cf_segment_frame_barrier(
     const uint8_t *is_ink,
     const uint8_t *ink_alpha,
+    const uint8_t *user_barrier,
     int32_t *region_map,
     int32_t *edt_sq_out,
     int W,
@@ -587,18 +625,30 @@ int cf_segment_frame(
     int max_gap_px,
     int sliver_max_area
 ) {
-    if (W <= 0 || H <= 0) return 1;
+    if (!is_ink || !ink_alpha || !region_map || !edt_sq_out || !cf_dims_ok(W, H)) return 1;
     if (max_gap_px < 0) max_gap_px = 0;
     if (max_gap_px > 64) max_gap_px = 64;
+#ifdef __wasm__
+    uintptr_t saved_hp = cf_heap_ptr;
+#endif
     int N = W * H;
     uint8_t *barrier = (uint8_t *)malloc((size_t)N);
     uint8_t *wall = (uint8_t *)malloc((size_t)N);
     int32_t *queue = (int32_t *)malloc((size_t)N * sizeof(int32_t));
+    if (!barrier || !wall || !queue) {
+        memset(region_map, 0, (size_t)N * sizeof(int32_t));
+        memset(edt_sq_out, 0, (size_t)N * sizeof(int32_t));
+        free(barrier); free(wall); free(queue);
+#ifdef __wasm__
+        cf_heap_ptr = saved_hp;
+#endif
+        return 1;
+    }
 
-    /* Step 1: Directional endpoint gap-bridging on crisp solid ink */
+    /* Step 1: Directional endpoint gap-bridging on crisp solid ink + optional artist invisible barriers */
     int bridges = cf_bridge_gaps_internal(is_ink, barrier, W, H, max_gap_px);
     for (int i = 0; i < N; i++) {
-        wall[i] = (is_ink[i] || barrier[i]) ? 1 : 0;
+        wall[i] = (is_ink[i] || barrier[i] || (user_barrier && user_barrier[i])) ? 1 : 0;
         region_map[i] = -1;
     }
 
@@ -796,7 +846,23 @@ int cf_segment_frame(
     free(barrier);
     free(wall);
     free(queue);
+#ifdef __wasm__
+    cf_heap_ptr = saved_hp;
+#endif
     return next_id;
+}
+
+int cf_segment_frame(
+    const uint8_t *is_ink,
+    const uint8_t *ink_alpha,
+    int32_t *region_map,
+    int32_t *edt_sq_out,
+    int W,
+    int H,
+    int max_gap_px,
+    int sliver_max_area
+) {
+    return cf_segment_frame_barrier(is_ink, ink_alpha, NULL, region_map, edt_sq_out, W, H, max_gap_px, sliver_max_area);
 }
 
 void cf_compute_coarse_flow(
@@ -809,6 +875,10 @@ void cf_compute_coarse_flow(
     int init_dx4,
     int init_dy4
 ) {
+    if (!edt_a || !edt_b || !flow_x || !flow_y || !cf_dims_ok(W, H)) return;
+#ifdef __wasm__
+    uintptr_t saved_hp = cf_heap_ptr;
+#endif
     int W4 = (W + 3) >> 2, H4 = (H + 3) >> 2;
     int W8 = (W4 + 1) >> 1, H8 = (H4 + 1) >> 1;
     int W16 = (W8 + 1) >> 1, H16 = (H8 + 1) >> 1;
@@ -957,6 +1027,9 @@ void cf_compute_coarse_flow(
 
     free(d4a); free(d4b); free(d8a); free(d8b); free(d16a); free(d16b);
     free(fx16); free(fy16); free(fx8); free(fy8); free(fx4); free(fy4);
+#ifdef __wasm__
+    cf_heap_ptr = saved_hp;
+#endif
 }
 
 void cf_region_stats_and_rag(
@@ -1035,10 +1108,267 @@ void cf_warped_overlap(
             int idx4 = y4 * W4 + x4;
             int tx = (int)lroundf((float)x + flow_x[idx4] * 4.0f);
             int ty = (int)lroundf((float)y + flow_y[idx4] * 4.0f);
-            if (tx >= 0 && tx < W && ty >= 0 && ty < H) {
+    if (tx >= 0 && tx < W && ty >= 0 && ty < H) {
                 int s = rm_b[ty * W + tx];
                 if (s >= 0 && s < n_b) overlap[r * n_b + s]++;
             }
         }
     }
+}
+
+/* Separable 1D integer-exact box blur (0 floating-point drift across C99 / WASM / Pure TS). */
+static void box_blur_i32_pass(const int32_t *src, int32_t *tmp, int32_t *dst, int W, int H, int rad) {
+    if (rad < 1) {
+        memcpy(dst, src, (size_t)W * H * sizeof(int32_t));
+        return;
+    }
+    for (int y = 0; y < H; y++) {
+        int row = y * W;
+        int32_t acc = 0;
+        int cnt = 0;
+        int x_init = rad < W ? rad : W - 1;
+        for (int xx = 0; xx <= x_init; xx++) { acc += src[row + xx]; cnt++; }
+        for (int x = 0; x < W; x++) {
+            tmp[row + x] = (acc + (cnt >> 1)) / cnt;
+            int rem = x - rad;
+            int add = x + rad + 1;
+            if (rem >= 0) { acc -= src[row + rem]; cnt--; }
+            if (add < W) { acc += src[row + add]; cnt++; }
+        }
+    }
+    for (int x = 0; x < W; x++) {
+        int32_t acc = 0;
+        int cnt = 0;
+        int y_init = rad < H ? rad : H - 1;
+        for (int yy = 0; yy <= y_init; yy++) { acc += tmp[yy * W + x]; cnt++; }
+        for (int y = 0; y < H; y++) {
+            dst[y * W + x] = (acc + (cnt >> 1)) / cnt;
+            int rem = y - rad;
+            int add = y + rad + 1;
+            if (rem >= 0) { acc -= tmp[rem * W + x]; cnt--; }
+            if (add < H) { acc += tmp[add * W + x]; cnt++; }
+        }
+    }
+}
+
+/* Deterministic 2.5D Inflated-Pillow Auto Cel-Shadowing from interior region SDFs.
+ * Computes exact interior Euclidean distance inside each painted color region, smooths the
+ * interior height field via integer-exact box passes for temporal coherence across frames,
+ * and shades against a 3D directional studio key light to yield crisp 1-tone anime cel shadows
+ * clipped strictly inside painted regions (0 outside bg, 0-pixel-diff C99 <-> WASM <-> TS).
+ */
+void cf_compute_cel_shadow(
+    const int32_t *labels,
+    int W,
+    int H,
+    float light_x,
+    float light_y,
+    float width_px,
+    float softness,
+    uint8_t *shadow_out
+) {
+    if (!labels || !shadow_out || !cf_dims_ok(W, H)) return;
+    int N = W * H;
+    width_px = cf_cleanf(width_px, 12.0f, 2.0f, 48.0f);
+    softness = cf_cleanf(softness, 0.15f, 0.0f, 1.0f);
+
+    float lx = cf_cleanf(light_x, -0.70710678f, -10.0f, 10.0f);
+    float ly = cf_cleanf(light_y, -0.70710678f, -10.0f, 10.0f);
+    float ln = sqrtf(lx * lx + ly * ly);
+    if (ln < 1e-4f) {
+        lx = -0.70710678f;
+        ly = -0.70710678f;
+    } else {
+        lx /= ln;
+        ly /= ln;
+    }
+
+#ifdef __wasm__
+    uintptr_t saved_hp = cf_heap_ptr;
+#endif
+    uint8_t *bmask = (uint8_t *)malloc((size_t)N);
+    int32_t *d_sq = (int32_t *)malloc((size_t)N * sizeof(int32_t));
+    int32_t *phi_a = (int32_t *)malloc((size_t)N * sizeof(int32_t));
+    int32_t *phi_b = (int32_t *)malloc((size_t)N * sizeof(int32_t));
+    int32_t *tmp_i32 = (int32_t *)malloc((size_t)N * sizeof(int32_t));
+    int32_t *loc_max = (int32_t *)malloc((size_t)N * sizeof(int32_t));
+    if (!bmask || !d_sq || !phi_a || !phi_b || !tmp_i32 || !loc_max) {
+        memset(shadow_out, 0, (size_t)N);
+        free(bmask); free(d_sq); free(phi_a); free(phi_b); free(tmp_i32); free(loc_max);
+#ifdef __wasm__
+        cf_heap_ptr = saved_hp;
+#endif
+        return;
+    }
+
+    int any_fg = 0;
+    for (int y = 0; y < H; y++) {
+        int row = y * W;
+        for (int x = 0; x < W; x++) {
+            int i = row + x;
+            int32_t lbl = labels[i];
+            if (lbl <= 0) {
+                bmask[i] = 1;
+                continue;
+            }
+            any_fg = 1;
+            int is_b = 0;
+            if (x == 0 || x == W - 1 || y == 0 || y == H - 1) is_b = 1;
+            else if (labels[i - 1] != lbl || labels[i + 1] != lbl || labels[i - W] != lbl || labels[i + W] != lbl) is_b = 1;
+            bmask[i] = (uint8_t)is_b;
+        }
+    }
+    if (!any_fg) {
+        memset(shadow_out, 0, (size_t)N);
+        free(bmask); free(d_sq); free(phi_a); free(phi_b); free(tmp_i32); free(loc_max);
+#ifdef __wasm__
+        cf_heap_ptr = saved_hp;
+#endif
+        return;
+    }
+
+    cf_edt_sq(bmask, d_sq, W, H);
+
+    float max_d = width_px * 1.6f;
+    for (int i = 0; i < N; i++) {
+        if (labels[i] <= 0) {
+            phi_a[i] = 0;
+        } else {
+            float d = sqrtf((float)d_sq[i]);
+            if (d > max_d) d = max_d;
+            phi_a[i] = (int32_t)floorf(d * 256.0f + 0.5f);
+        }
+    }
+
+    int r_sm = (int)floorf(width_px * 0.40f + 0.5f);
+    if (r_sm < 2) r_sm = 2;
+    if (r_sm > 10) r_sm = 10;
+    box_blur_i32_pass(phi_a, tmp_i32, phi_b, W, H, r_sm);
+    box_blur_i32_pass(phi_b, tmp_i32, phi_a, W, H, r_sm);
+
+    /* Same-label O(N) monotonic-deque local half-thickness so thin fingers & horn rings get proportional shadows */
+    int r_loc = (int)floorf(width_px + 0.5f);
+    if (r_loc < 4) r_loc = 4;
+    if (r_loc > 18) r_loc = 18;
+    int max_dim = W > H ? W : H;
+    int32_t *dq_pos = (int32_t *)malloc((size_t)max_dim * sizeof(int32_t));
+    int32_t *dq_val = (int32_t *)malloc((size_t)max_dim * sizeof(int32_t));
+    if (!dq_pos || !dq_val) {
+        memset(shadow_out, 0, (size_t)N);
+        free(dq_pos); free(dq_val);
+        free(bmask); free(d_sq); free(phi_a); free(phi_b); free(tmp_i32); free(loc_max);
+#ifdef __wasm__
+        cf_heap_ptr = saved_hp;
+#endif
+        return;
+    }
+
+    for (int y = 0; y < H; y++) {
+        int row = y * W;
+        int qh = 0, qt = 0;
+        int32_t prev_lbl = 0;
+        for (int x = 0; x < W; x++) {
+            int i = row + x;
+            int32_t lbl = labels[i];
+            if (lbl <= 0) { tmp_i32[i] = 0; qh = qt = 0; prev_lbl = 0; continue; }
+            if (lbl != prev_lbl) { qh = qt = 0; prev_lbl = lbl; }
+            int32_t v = d_sq[i];
+            while (qh < qt && x - dq_pos[qh] > r_loc) qh++;
+            while (qh < qt && dq_val[qt - 1] <= v) qt--;
+            dq_pos[qt] = x; dq_val[qt] = v; qt++;
+            tmp_i32[i] = dq_val[qh];
+        }
+        qh = qt = 0; prev_lbl = 0;
+        for (int x = W - 1; x >= 0; x--) {
+            int i = row + x;
+            int32_t lbl = labels[i];
+            if (lbl <= 0) { qh = qt = 0; prev_lbl = 0; continue; }
+            if (lbl != prev_lbl) { qh = qt = 0; prev_lbl = lbl; }
+            int32_t v = d_sq[i];
+            while (qh < qt && dq_pos[qh] - x > r_loc) qh++;
+            while (qh < qt && dq_val[qt - 1] <= v) qt--;
+            dq_pos[qt] = x; dq_val[qt] = v; qt++;
+            if (dq_val[qh] > tmp_i32[i]) tmp_i32[i] = dq_val[qh];
+        }
+    }
+    for (int x = 0; x < W; x++) {
+        int qh = 0, qt = 0;
+        int32_t prev_lbl = 0;
+        for (int y = 0; y < H; y++) {
+            int i = y * W + x;
+            int32_t lbl = labels[i];
+            if (lbl <= 0) { loc_max[i] = 0; qh = qt = 0; prev_lbl = 0; continue; }
+            if (lbl != prev_lbl) { qh = qt = 0; prev_lbl = lbl; }
+            int32_t v = tmp_i32[i];
+            while (qh < qt && y - dq_pos[qh] > r_loc) qh++;
+            while (qh < qt && dq_val[qt - 1] <= v) qt--;
+            dq_pos[qt] = y; dq_val[qt] = v; qt++;
+            loc_max[i] = dq_val[qh];
+        }
+        qh = qt = 0; prev_lbl = 0;
+        for (int y = H - 1; y >= 0; y--) {
+            int i = y * W + x;
+            int32_t lbl = labels[i];
+            if (lbl <= 0) { qh = qt = 0; prev_lbl = 0; continue; }
+            if (lbl != prev_lbl) { qh = qt = 0; prev_lbl = lbl; }
+            int32_t v = tmp_i32[i];
+            while (qh < qt && dq_pos[qh] - y > r_loc) qh++;
+            while (qh < qt && dq_val[qt - 1] <= v) qt--;
+            dq_pos[qt] = y; dq_val[qt] = v; qt++;
+            if (dq_val[qh] > loc_max[i]) loc_max[i] = dq_val[qh];
+        }
+    }
+    free(dq_pos); free(dq_val);
+
+    const float l3x = lx * 0.8660254f;
+    const float l3y = ly * 0.8660254f;
+    const float l3z = 0.5f;
+    const float thresh = 0.36f;
+    const float eps = 0.015f + 0.14f * softness;
+    const float inv_2eps = 1.0f / (2.0f * eps);
+    const float w_cap = width_px * 1.45f;
+
+    for (int y = 0; y < H; y++) {
+        int row = y * W;
+        int ym = y > 0 ? y - 1 : 0;
+        int yp = y + 1 < H ? y + 1 : H - 1;
+        for (int x = 0; x < W; x++) {
+            int i = row + x;
+            if (labels[i] <= 0) {
+                shadow_out[i] = 0;
+                continue;
+            }
+            int xm = x > 0 ? x - 1 : 0;
+            int xp = x + 1 < W ? x + 1 : W - 1;
+            float gx = (float)(phi_a[row + xp] - phi_a[row + xm]);
+            float gy = (float)(phi_a[yp * W + x] - phi_a[ym * W + x]);
+            float gn = sqrtf(gx * gx + gy * gy);
+            float nx = 0.0f, ny = 0.0f;
+            if (gn > 1e-3f) {
+                nx = -gx / gn;
+                ny = -gy / gn;
+            }
+
+            float local_r = sqrtf((float)loc_max[i]);
+            float r_eff = local_r * 0.95f;
+            if (r_eff < 2.5f) r_eff = 2.5f;
+            if (r_eff > w_cap) r_eff = w_cap;
+
+            float d_in = sqrtf((float)d_sq[i]);
+            float s = cf_clampf(1.0f - d_in / r_eff, 0.0f, 1.0f);
+            float nz_sq = 1.0f - s * s;
+            float nz = nz_sq > 0.0f ? sqrtf(nz_sq) : 0.0f;
+
+            float ndotl = (nx * s) * l3x + (ny * s) * l3y + nz * l3z;
+            float u = cf_clampf((thresh - ndotl + eps) * inv_2eps, 0.0f, 1.0f);
+            float sm = u * u * (3.0f - 2.0f * u);
+            int a = (int)floorf(sm * 255.0f + 0.5f);
+            shadow_out[i] = (uint8_t)(a < 0 ? 0 : (a > 255 ? 255 : a));
+        }
+    }
+
+    free(bmask); free(d_sq); free(phi_a); free(phi_b); free(tmp_i32); free(loc_max);
+#ifdef __wasm__
+    cf_heap_ptr = saved_hp;
+#endif
 }

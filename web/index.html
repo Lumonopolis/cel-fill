@@ -21,7 +21,7 @@
 
         <select id="demoSelect" class="ctrl select" aria-label="Sample animation"></select>
 
-        <button id="openBtn" class="ctrl btn" type="button" title="Open PNG frame sequence">
+        <button id="openBtn" class="ctrl btn desktop-only" type="button" title="Open PNG frame sequence">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
             <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/>
           </svg>
@@ -31,13 +31,33 @@
       </div>
 
       <div class="bar-group bar-center desktop-only">
+        <div class="tool-seg" role="radiogroup" aria-label="Canvas tool">
+          <button id="toolPaintBtn" class="seg-btn" type="button" role="radio" aria-checked="true" title="Paint bucket (P)">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+              <path d="m19 11-8-8-8.6 8.6a2 2 0 0 0 0 2.8l5.2 5.2c.8.8 2 .8 2.8 0L19 11Z"/>
+              <path d="m5 2 5 5M2 13h15M22 20a2 2 0 1 1-4 0c0-1.6 1.7-2.4 2-4 .3 1.6 2 2.4 2 4Z"/>
+            </svg>
+            <span>Paint</span>
+          </button>
+          <button id="toolBarrierBtn" class="seg-btn" type="button" role="radio" aria-checked="false" title="Invisible gap-barrier pen (B)">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+              <path d="M4 19 19 4" stroke-dasharray="3 2.5"/><path d="M15 3h6v6"/>
+            </svg>
+            <span>Barrier</span>
+          </button>
+        </div>
+
+        <button id="clearBarriersBtn" class="ctrl btn barrier-clear-btn" type="button" hidden title="Clear barrier strokes on this frame">
+          <span>Clear</span>
+        </button>
+
         <label class="slider-ctrl" title="Gap-closing radius in pixels">
           <span class="slider-lbl">Gap</span>
           <input id="gapSlider" type="range" min="2" max="16" step="1" value="8" aria-label="Gap closing radius" />
           <span id="gapVal" class="mono-val">8px</span>
         </label>
 
-        <button id="onionBtn" class="ctrl btn toggle" type="button" aria-pressed="false" title="Toggle onion skin (O)">
+        <button id="onionBtn" class="ctrl btn toggle" type="button" aria-pressed="false" title="Toggle dual onion skin (O)">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
             <circle cx="9.5" cy="12" r="5.5"/><circle cx="14.5" cy="12" r="5.5" stroke-dasharray="3 2"/>
           </svg>
@@ -53,6 +73,52 @@
       </div>
 
       <div class="bar-group bar-right">
+        <button id="toolToggleMobile" class="ctrl btn icon-btn toggle mobile-only" type="button" aria-pressed="false" aria-label="Toggle invisible barrier pen" title="Invisible barrier pen (B)">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <path d="M4 19 19 4" stroke-dasharray="3 2.5"/><path d="M15 3h6v6"/>
+          </svg>
+        </button>
+
+        <div class="menu-wrap">
+          <button id="shadowBtn" class="ctrl btn toggle" type="button" aria-pressed="false" aria-haspopup="dialog" aria-expanded="false" title="Auto cel shadows & light direction (S)">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+              <circle cx="12" cy="12" r="8"/><path d="M12 4a8 8 0 0 1 0 16Z" fill="currentColor"/>
+            </svg>
+            <span class="lbl">Shadow</span>
+          </button>
+          <div id="shadowMenu" class="popover shadow-popover align-right" role="dialog" aria-label="Cel shadow controls" hidden>
+            <div class="shadow-head">
+              <span class="shadow-title">Cel Shadows</span>
+              <button id="shadowEnabledBtn" class="ctrl btn toggle mini-toggle" type="button" aria-pressed="false">Off</button>
+            </div>
+            <div class="light-puck-wrap">
+              <canvas id="lightPuck" class="light-puck" width="116" height="116" tabindex="0" role="slider" aria-label="Light direction angle" aria-valuemin="-180" aria-valuemax="180" aria-valuenow="-135" aria-valuetext="-135°"></canvas>
+              <span id="lightAngleVal" class="mono-val light-angle">-135°</span>
+            </div>
+            <label class="pop-row shadow-row">
+              <span>Width</span>
+              <input id="shadowWidthSlider" type="range" min="4" max="28" step="1" value="12" aria-label="Shadow band width" />
+              <span id="shadowWidthVal" class="mono-val">12px</span>
+            </label>
+            <label class="pop-row shadow-row">
+              <span>Depth</span>
+              <input id="shadowOpacitySlider" type="range" min="15" max="75" step="1" value="42" aria-label="Shadow multiply depth" />
+              <span id="shadowOpacityVal" class="mono-val">42%</span>
+            </label>
+            <div class="tint-row" role="radiogroup" aria-label="Shadow tint">
+              <button class="tint-btn" type="button" role="radio" aria-checked="true" data-shadow-tint="#584c7a">
+                <span class="tint-dot" style="background:#584c7a"></span><span>Cool</span>
+              </button>
+              <button class="tint-btn" type="button" role="radio" aria-checked="false" data-shadow-tint="#7a4a44">
+                <span class="tint-dot" style="background:#7a4a44"></span><span>Warm</span>
+              </button>
+              <button class="tint-btn" type="button" role="radio" aria-checked="false" data-shadow-tint="#485060">
+                <span class="tint-dot" style="background:#485060"></span><span>Slate</span>
+              </button>
+            </div>
+          </div>
+        </div>
+
         <button id="confBtn" class="ctrl btn toggle" type="button" aria-pressed="false" title="Toggle confidence heatmap (C)">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
             <path d="M12 3 2.8 19a1 1 0 0 0 .87 1.5h16.66a1 1 0 0 0 .87-1.5L12 3Z"/><path d="M12 9v4M12 16.5h.01"/>
@@ -83,22 +149,24 @@
         </button>
 
         <div class="menu-wrap">
-          <button id="moreBtn" class="ctrl btn icon-btn mobile-only" type="button" aria-haspopup="menu" aria-expanded="false" aria-label="More tools">
+          <button id="moreBtn" class="ctrl btn icon-btn mobile-only" type="button" aria-haspopup="dialog" aria-expanded="false" aria-label="More tools">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
               <circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/>
             </svg>
           </button>
-          <div id="moreMenu" class="popover" role="menu" hidden>
+          <div id="moreMenu" class="popover" role="dialog" aria-label="More tools" hidden>
+            <button id="openBtnMobile" class="pop-item" type="button">Open PNG sequence…</button>
             <label class="pop-row">
               <span>Gap</span>
               <input id="gapSliderMobile" type="range" min="2" max="16" step="1" value="8" aria-label="Gap closing radius" />
               <span id="gapValMobile" class="mono-val">8px</span>
             </label>
-            <button id="onionBtnMobile" class="pop-item" type="button" role="menuitemcheckbox" aria-checked="false">Onion skin</button>
-            <button id="bgBtnMobile" class="pop-item" type="button" role="menuitemcheckbox" aria-checked="false">Checkerboard bg</button>
-            <button id="undoBtnMobile" class="pop-item" type="button" role="menuitem">Undo</button>
-            <button id="redoBtnMobile" class="pop-item" type="button" role="menuitem">Redo</button>
-            <button id="resetBtnMobile" class="pop-item" type="button" role="menuitem">Clear all edits</button>
+            <button id="clearBarriersBtnMobile" class="pop-item" type="button" hidden>Clear frame barriers</button>
+            <button id="onionBtnMobile" class="pop-item" type="button" role="checkbox" aria-checked="false">Onion skin (prev/next)</button>
+            <button id="bgBtnMobile" class="pop-item" type="button" role="checkbox" aria-checked="false">Checkerboard bg</button>
+            <button id="undoBtnMobile" class="pop-item" type="button">Undo</button>
+            <button id="redoBtnMobile" class="pop-item" type="button">Redo</button>
+            <button id="resetBtnMobile" class="pop-item" type="button">Clear all edits</button>
           </div>
         </div>
 
@@ -110,6 +178,8 @@
             <span class="lbl">Export</span>
           </button>
           <div id="exportMenu" class="popover align-right" role="menu" hidden>
+            <button class="pop-item" type="button" role="menuitem" data-export="psd">Layered Frame (.psd — CSP / PS)</button>
+            <button class="pop-item" type="button" role="menuitem" data-export="psd-zip">Layered Sequence (.psd .zip)</button>
             <button class="pop-item" type="button" role="menuitem" data-export="flat-zip">Flat PNGs (transparent, .zip)</button>
             <button class="pop-item" type="button" role="menuitem" data-export="mattes-zip">Color Mattes (.zip)</button>
             <button class="pop-item" type="button" role="menuitem" data-export="ora">Layered Frame (.ora)</button>
@@ -163,7 +233,7 @@
           <button id="nextBtn" class="ctrl btn icon-btn" type="button" aria-label="Next frame" title="Next frame (→)">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8.6 18.6 15.2 12 8.6 5.4 10 4l8 8-8 8-1.4-1.4Z"/></svg>
           </button>
-          <button id="fpsBtn" class="ctrl btn mono-btn" type="button" title="Toggle playback FPS">12fps</button>
+          <button id="fpsBtn" class="ctrl btn mono-btn" type="button" title="Toggle 12 / 24 fps playback">12fps</button>
         </div>
 
         <div class="frames-strip" id="framesStrip" role="tablist" aria-label="Animation frames"></div>

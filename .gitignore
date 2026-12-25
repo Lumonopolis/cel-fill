@@ -5,6 +5,9 @@ __pycache__/
 *.dylib
 *.dll
 .pytest_cache/
+.venv/
+*.egg-info/
+uv.lock
 dist/
 node_modules/
 bench/results/*.png

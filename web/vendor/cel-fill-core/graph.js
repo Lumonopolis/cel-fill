@@ -167,14 +167,24 @@ function fgConnectedObjects(nRegions, adjLists) {
     }
     return { comp, nComps: cid };
 }
+export function computeCelShadow(labels, width, height, opts = {}) {
+    const backend = getActiveBackend(opts.backend ?? "auto");
+    return backend.computeCelShadow(labels, width, height, opts.lightX ?? -0.70710678, opts.lightY ?? -0.70710678, opts.widthPx ?? 12.0, opts.softness ?? 0.15);
+}
 export function analyzeFrame(lineGray, width, height, opts = {}) {
+    if (width <= 0 || height <= 0) {
+        throw new RangeError(`analyzeFrame expects positive dimensions, got ${width}x${height}`);
+    }
+    if (lineGray.length !== width * height) {
+        throw new RangeError(`lineGray length (${lineGray.length}) does not match ${width}x${height}`);
+    }
     const maxGapPx = opts.maxGapPx ?? 8;
     const inkThreshold = opts.inkThreshold ?? 96;
     const denoiseMode = opts.denoiseMode ?? 1;
     const sliverMaxArea = opts.sliverMaxArea ?? 24;
     const backend = getActiveBackend(opts.backend ?? "auto");
     const { inkAlpha, isInk } = backend.extractInk(lineGray, width, height, inkThreshold, denoiseMode);
-    const { regionMap, edtSqOut, nRegions } = backend.segmentFrame(isInk, inkAlpha, width, height, maxGapPx, sliverMaxArea);
+    const { regionMap, edtSqOut, nRegions } = backend.segmentFrame(isInk, inkAlpha, width, height, maxGapPx, sliverMaxArea, opts.barrierMask ?? null);
     const { area, sumX, sumY, bbox, perim, ragCounts } = backend.regionStatsAndRag(regionMap, width, height, nRegions);
     const adjLists = Array.from({ length: nRegions }, () => []);
     const nbMaps = Array.from({ length: nRegions }, () => new Map());
@@ -628,81 +638,170 @@ function precomputeObjectRelockGeom(frames, width, height) {
     }
     return out;
 }
+function computePairGraph(fa, fb, width, height, backend) {
+    let initDx4 = 0;
+    let initDy4 = 0;
+    if (fa.nFgObjects === 1 && fb.nFgObjects === 1) {
+        const cax = 0.5 * (fa.fgBbox[0] + fa.fgBbox[2]);
+        const cay = 0.5 * (fa.fgBbox[1] + fa.fgBbox[3]);
+        const cbx = 0.5 * (fb.fgBbox[0] + fb.fgBbox[2]);
+        const cby = 0.5 * (fb.fgBbox[1] + fb.fgBbox[3]);
+        initDx4 = Math.floor((cbx - cax) * 0.25 + 0.5);
+        initDy4 = Math.floor((cby - cay) * 0.25 + 0.5);
+    }
+    const fwdFlow = backend.computeCoarseFlow(fa.edtSq, fb.edtSq, width, height, initDx4, initDy4);
+    const fe = buildPairTransitions(fa, fb, fwdFlow.flowX, fwdFlow.flowY, backend);
+    const bwdFlow = backend.computeCoarseFlow(fb.edtSq, fa.edtSq, width, height, -initDx4, -initDy4);
+    const be = buildPairTransitions(fb, fa, bwdFlow.flowX, bwdFlow.flowY, backend);
+    const fwdInB = Array.from({ length: fb.nRegions }, () => []);
+    const bwdInA = Array.from({ length: fa.nRegions }, () => []);
+    const fwdW = new Map();
+    const bwdW = new Map();
+    const fwdIou = new Map();
+    const bwdIou = new Map();
+    for (let r = 0; r < fe.length; r++) {
+        for (const e of fe[r]) {
+            const k = `${r},${e.dst}`;
+            const covS = Math.min(1.0, Math.max(e.iou, e.recallDst) / 0.15);
+            fwdW.set(k, (fwdW.get(k) ?? 0) + 0.55 * e.score * covS);
+            bwdW.set(k, (bwdW.get(k) ?? 0) + 0.55 * e.score);
+            const curIou = Math.max(e.iou, e.isDisocclusion ? 0.0 : 0.65 * e.recallDst);
+            fwdIou.set(k, Math.max(fwdIou.get(k) ?? 0, curIou * covS));
+            bwdIou.set(k, Math.max(bwdIou.get(k) ?? 0, curIou));
+        }
+    }
+    for (let s = 0; s < be.length; s++) {
+        for (const e of be[s]) {
+            const k = `${e.dst},${s}`;
+            const covR = Math.min(1.0, Math.max(e.iou, e.recallDst) / 0.15);
+            fwdW.set(k, (fwdW.get(k) ?? 0) + 0.55 * e.score);
+            bwdW.set(k, (bwdW.get(k) ?? 0) + 0.55 * e.score * covR);
+            const curIou = Math.max(e.iou, e.isDisocclusion ? 0.0 : 0.65 * e.recallDst);
+            fwdIou.set(k, Math.max(fwdIou.get(k) ?? 0, curIou));
+            bwdIou.set(k, Math.max(bwdIou.get(k) ?? 0, curIou * covR));
+        }
+    }
+    for (const [k, w] of fwdW) {
+        if (w < 0.02)
+            continue;
+        const sep = k.indexOf(",");
+        const r = parseInt(k.slice(0, sep), 10);
+        const s = parseInt(k.slice(sep + 1), 10);
+        fwdInB[s].push([r, w, fwdIou.get(k)]);
+    }
+    for (const [k, w] of bwdW) {
+        if (w < 0.02)
+            continue;
+        const sep = k.indexOf(",");
+        const r = parseInt(k.slice(0, sep), 10);
+        const s = parseInt(k.slice(sep + 1), 10);
+        bwdInA[r].push([s, w, bwdIou.get(k)]);
+    }
+    return { fe, be, fwdInB, bwdInA };
+}
 export function analyzeShot(lineGrays, width, height, opts = {}) {
+    if (!lineGrays || lineGrays.length === 0) {
+        throw new RangeError("analyzeShot requires at least one frame");
+    }
     const maxGapPx = opts.maxGapPx ?? 8;
+    const inkThreshold = opts.inkThreshold ?? 96;
+    const denoiseMode = opts.denoiseMode ?? 1;
+    const sliverMaxArea = opts.sliverMaxArea ?? 24;
     const backend = getActiveBackend(opts.backend ?? "auto");
-    const frames = lineGrays.map((g) => analyzeFrame(g, width, height, opts));
+    const bms = opts.barrierMasks;
+    const frames = lineGrays.map((g, idx) => {
+        let barrierMask = null;
+        if (bms instanceof Map) {
+            barrierMask = bms.get(idx) ?? null;
+        }
+        else if (Array.isArray(bms) && idx < bms.length) {
+            barrierMask = bms[idx] ?? null;
+        }
+        return analyzeFrame(g, width, height, { ...opts, barrierMask });
+    });
     const T = frames.length;
     const fwdEdges = Array.from({ length: T }, () => []);
     const bwdEdges = Array.from({ length: T }, () => []);
-    for (let t = 0; t < T - 1; t++) {
-        const fa = frames[t];
-        const fb = frames[t + 1];
-        let initDx4 = 0;
-        let initDy4 = 0;
-        if (fa.nFgObjects === 1 && fb.nFgObjects === 1) {
-            const cax = 0.5 * (fa.fgBbox[0] + fa.fgBbox[2]);
-            const cay = 0.5 * (fa.fgBbox[1] + fa.fgBbox[3]);
-            const cbx = 0.5 * (fb.fgBbox[0] + fb.fgBbox[2]);
-            const cby = 0.5 * (fb.fgBbox[1] + fb.fgBbox[3]);
-            initDx4 = Math.floor((cbx - cax) * 0.25 + 0.5);
-            initDy4 = Math.floor((cby - cay) * 0.25 + 0.5);
-        }
-        const fwdFlow = backend.computeCoarseFlow(fa.edtSq, fb.edtSq, width, height, initDx4, initDy4);
-        fwdEdges[t] = buildPairTransitions(fa, fb, fwdFlow.flowX, fwdFlow.flowY, backend);
-        const bwdFlow = backend.computeCoarseFlow(fb.edtSq, fa.edtSq, width, height, -initDx4, -initDy4);
-        bwdEdges[t + 1] = buildPairTransitions(fb, fa, bwdFlow.flowX, bwdFlow.flowY, backend);
-    }
     const fwdIn = frames.map((f) => Array.from({ length: f.nRegions }, () => []));
     const bwdIn = frames.map((f) => Array.from({ length: f.nRegions }, () => []));
     for (let t = 0; t < T - 1; t++) {
-        const fwdW = new Map();
-        const bwdW = new Map();
-        const fwdIou = new Map();
-        const bwdIou = new Map();
-        const fe = fwdEdges[t];
-        for (let r = 0; r < fe.length; r++) {
-            for (const e of fe[r]) {
-                const k = `${r},${e.dst}`;
-                const covS = Math.min(1.0, Math.max(e.iou, e.recallDst) / 0.15);
-                fwdW.set(k, (fwdW.get(k) ?? 0) + 0.55 * e.score * covS);
-                bwdW.set(k, (bwdW.get(k) ?? 0) + 0.55 * e.score);
-                const curIou = Math.max(e.iou, e.isDisocclusion ? 0.0 : 0.65 * e.recallDst);
-                fwdIou.set(k, Math.max(fwdIou.get(k) ?? 0, curIou * covS));
-                bwdIou.set(k, Math.max(bwdIou.get(k) ?? 0, curIou));
-            }
-        }
-        const be = bwdEdges[t + 1];
-        for (let s = 0; s < be.length; s++) {
-            for (const e of be[s]) {
-                const k = `${e.dst},${s}`;
-                const covR = Math.min(1.0, Math.max(e.iou, e.recallDst) / 0.15);
-                fwdW.set(k, (fwdW.get(k) ?? 0) + 0.55 * e.score);
-                bwdW.set(k, (bwdW.get(k) ?? 0) + 0.55 * e.score * covR);
-                const curIou = Math.max(e.iou, e.isDisocclusion ? 0.0 : 0.65 * e.recallDst);
-                fwdIou.set(k, Math.max(fwdIou.get(k) ?? 0, curIou));
-                bwdIou.set(k, Math.max(bwdIou.get(k) ?? 0, curIou * covR));
-            }
-        }
-        for (const [k, w] of fwdW) {
-            if (w < 0.02)
-                continue;
-            const sep = k.indexOf(",");
-            const r = parseInt(k.slice(0, sep), 10);
-            const s = parseInt(k.slice(sep + 1), 10);
-            fwdIn[t + 1][s].push([r, w, fwdIou.get(k)]);
-        }
-        for (const [k, w] of bwdW) {
-            if (w < 0.02)
-                continue;
-            const sep = k.indexOf(",");
-            const r = parseInt(k.slice(0, sep), 10);
-            const s = parseInt(k.slice(sep + 1), 10);
-            bwdIn[t][r].push([s, w, bwdIou.get(k)]);
-        }
+        const { fe, be, fwdInB, bwdInA } = computePairGraph(frames[t], frames[t + 1], width, height, backend);
+        fwdEdges[t] = fe;
+        bwdEdges[t + 1] = be;
+        fwdIn[t + 1] = fwdInB;
+        bwdIn[t] = bwdInA;
     }
     const objRelockGeom = precomputeObjectRelockGeom(frames, width, height);
-    return { width, height, frames, fwdEdges, bwdEdges, fwdIn, bwdIn, objRelockGeom, maxGapPx };
+    return {
+        width,
+        height,
+        frames,
+        fwdEdges,
+        bwdEdges,
+        fwdIn,
+        bwdIn,
+        objRelockGeom,
+        maxGapPx,
+        inkThreshold,
+        denoiseMode,
+        sliverMaxArea,
+    };
+}
+export function updateFrameInShot(cache, frameIdx, lineGray, opts = {}) {
+    const T = cache.frames.length;
+    if (frameIdx < 0 || frameIdx >= T) {
+        throw new RangeError(`frameIdx ${frameIdx} out of bounds for ${T} frames`);
+    }
+    const maxGapPx = opts.maxGapPx ?? cache.maxGapPx;
+    const inkThreshold = opts.inkThreshold ?? cache.inkThreshold ?? 96;
+    const denoiseMode = opts.denoiseMode ?? cache.denoiseMode ?? 1;
+    const sliverMaxArea = opts.sliverMaxArea ?? cache.sliverMaxArea ?? 24;
+    const backend = getActiveBackend(opts.backend ?? "auto");
+    const newF = analyzeFrame(lineGray, cache.width, cache.height, {
+        maxGapPx,
+        inkThreshold,
+        denoiseMode,
+        sliverMaxArea,
+        barrierMask: opts.barrierMask ?? null,
+        backend: opts.backend ?? "auto",
+    });
+    const frames = cache.frames.slice();
+    frames[frameIdx] = newF;
+    const fwdEdges = cache.fwdEdges.slice();
+    const bwdEdges = cache.bwdEdges.slice();
+    const fwdIn = cache.fwdIn.slice();
+    const bwdIn = cache.bwdIn.slice();
+    fwdIn[frameIdx] = Array.from({ length: newF.nRegions }, () => []);
+    bwdIn[frameIdx] = Array.from({ length: newF.nRegions }, () => []);
+    if (frameIdx > 0) {
+        const { fe, be, fwdInB, bwdInA } = computePairGraph(frames[frameIdx - 1], frames[frameIdx], cache.width, cache.height, backend);
+        fwdEdges[frameIdx - 1] = fe;
+        bwdEdges[frameIdx] = be;
+        fwdIn[frameIdx] = fwdInB;
+        bwdIn[frameIdx - 1] = bwdInA;
+    }
+    if (frameIdx < T - 1) {
+        const { fe, be, fwdInB, bwdInA } = computePairGraph(frames[frameIdx], frames[frameIdx + 1], cache.width, cache.height, backend);
+        fwdEdges[frameIdx] = fe;
+        bwdEdges[frameIdx + 1] = be;
+        fwdIn[frameIdx + 1] = fwdInB;
+        bwdIn[frameIdx] = bwdInA;
+    }
+    const objRelockGeom = precomputeObjectRelockGeom(frames, cache.width, cache.height);
+    return {
+        width: cache.width,
+        height: cache.height,
+        frames,
+        fwdEdges,
+        bwdEdges,
+        fwdIn,
+        bwdIn,
+        objRelockGeom,
+        maxGapPx: T === 1 ? maxGapPx : cache.maxGapPx,
+        inkThreshold: T === 1 ? inkThreshold : (cache.inkThreshold ?? 96),
+        denoiseMode: T === 1 ? denoiseMode : (cache.denoiseMode ?? 1),
+        sliverMaxArea: T === 1 ? sliverMaxArea : (cache.sliverMaxArea ?? 24),
+    };
 }
 function argmaxRow(probs, rowOffset, C) {
     let bestIdx = 0;

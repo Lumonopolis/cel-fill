@@ -1,17 +1,23 @@
 import {
   analyzeShot,
+  computeCelShadow,
   exportColorMattesZip,
   exportFlatPngSequenceZip,
   exportLayeredOra,
+  exportLayeredPsd,
+  exportPsdSequenceZip,
   exportSpritesheetBundle,
   getActiveBackend,
   hexToRgb,
   initWasm,
   propagateLabels,
+  rasterizeBarrierStrokes,
+  updateFrameInShot,
 } from "./vendor/cel-fill-core/index.js";
 
 const LOW_CONF_THRESH = 0.12;
 const MIN_TRIAGE_AREA = 350;
+const MAX_SHADOW_CACHE_ENTRIES = 24;
 
 const DEFAULT_UPLOAD_PALETTE = [
   { id: 1, name: "Color 1", hex: "#2d3559" },
@@ -27,7 +33,13 @@ const DEFAULT_UPLOAD_PALETTE = [
 const els = {
   demoSelect: document.getElementById("demoSelect"),
   openBtn: document.getElementById("openBtn"),
+  openBtnMobile: document.getElementById("openBtnMobile"),
   fileInput: document.getElementById("fileInput"),
+  toolPaintBtn: document.getElementById("toolPaintBtn"),
+  toolBarrierBtn: document.getElementById("toolBarrierBtn"),
+  toolToggleMobile: document.getElementById("toolToggleMobile"),
+  clearBarriersBtn: document.getElementById("clearBarriersBtn"),
+  clearBarriersBtnMobile: document.getElementById("clearBarriersBtnMobile"),
   gapSlider: document.getElementById("gapSlider"),
   gapVal: document.getElementById("gapVal"),
   gapSliderMobile: document.getElementById("gapSliderMobile"),
@@ -36,6 +48,15 @@ const els = {
   onionBtnMobile: document.getElementById("onionBtnMobile"),
   bgBtn: document.getElementById("bgBtn"),
   bgBtnMobile: document.getElementById("bgBtnMobile"),
+  shadowBtn: document.getElementById("shadowBtn"),
+  shadowMenu: document.getElementById("shadowMenu"),
+  shadowEnabledBtn: document.getElementById("shadowEnabledBtn"),
+  lightPuck: document.getElementById("lightPuck"),
+  lightAngleVal: document.getElementById("lightAngleVal"),
+  shadowWidthSlider: document.getElementById("shadowWidthSlider"),
+  shadowWidthVal: document.getElementById("shadowWidthVal"),
+  shadowOpacitySlider: document.getElementById("shadowOpacitySlider"),
+  shadowOpacityVal: document.getElementById("shadowOpacityVal"),
   confBtn: document.getElementById("confBtn"),
   jumpConfBtn: document.getElementById("jumpConfBtn"),
   jumpConfText: document.getElementById("jumpConfText"),
@@ -73,6 +94,7 @@ const els = {
 };
 
 const ctx = els.canvas.getContext("2d", { willReadFrequently: false });
+const puckCtx = els.lightPuck.getContext("2d");
 
 const state = {
   demos: [],
@@ -83,18 +105,31 @@ const state = {
   lineGrays: [],
   gapPx: 8,
   fps: 12,
+  tool: "paint", // "paint" | "barrier"
+  barriers: new Map(), // Map<frameIdx, Array<{ points: Array<[number, number]> }>>
+  activeBarrierStroke: null,
+  barrierPointerId: null,
+  celShadow: {
+    enabled: false,
+    lightX: -Math.SQRT1_2,
+    lightY: -Math.SQRT1_2,
+    widthPx: 12,
+    softness: 0.15,
+    opacity: 0.42,
+    tintHex: "#584c7a",
+  },
   palette: [],
   defaultPalette: [],
   paletteRev: 0,
+  resultRev: 0,
   swatchRgbMap: new Map(),
   activeSwatchId: 1,
-  recolorDragActive: null, // { swatchId: number, origHex: string } | null
+  recolorDragActive: null,
   cache: null,
   result: null,
-  // Spatial anchors survive Gap-slider re-segmentation cleanly on both demos and uploads!
-  anchors: [], // Array<{ frame: number, x: number, y: number, label: number }>
-  edits: new Map(), // Map<frameIdx, Map<rid, labelId>> derived from anchors
-  undoStack: [], // Array<{ anchors, palette }>
+  anchors: [],
+  edits: new Map(),
+  undoStack: [],
   redoStack: [],
   currentFrame: 0,
   hoverRid: -1,
@@ -102,16 +137,118 @@ const state = {
   showConf: false,
   checkerBg: false,
   playing: false,
-  playTimer: 0,
+  playRafId: 0,
+  playLastTs: 0,
+  playAccumMs: 0,
   zoom: 1,
   panX: 0,
   panY: 0,
   exportBusy: false,
   loadToken: 0,
+  shotToken: 0,
+  workerActive: false,
   lastRippleMs: 0,
   lastRecolorMs: 0,
   lastAnalyzeMsPerFrame: 0,
+  lastBarrierUpdateMs: 0,
+  lastShadowMs: 0,
 };
+
+// Off-main-thread WASM Web Worker RPC bridge + serialized barrier-update queue
+let workerInst = null;
+let workerNextId = 1;
+const workerPending = new Map();
+let barrierQueue = Promise.resolve();
+
+function teardownWorker() {
+  state.workerActive = false;
+  window.__celFillWorkerActive = false;
+  for (const [, p] of workerPending) {
+    const err = new Error("Worker terminated");
+    err.name = "WorkerCrashError";
+    p.reject(err);
+  }
+  workerPending.clear();
+  if (workerInst) {
+    try {
+      workerInst.terminate();
+    } catch (_) {
+      // ignore
+    }
+    workerInst = null;
+  }
+}
+
+function workerCall(payload, transfer = []) {
+  if (!workerInst) {
+    const err = new Error("Worker unavailable");
+    err.name = "WorkerCrashError";
+    return Promise.reject(err);
+  }
+  return new Promise((resolve, reject) => {
+    const id = workerNextId++;
+    workerPending.set(id, { resolve, reject });
+    workerInst.postMessage({ ...payload, id }, transfer);
+  });
+}
+
+async function initWorkerBridge() {
+  if (typeof Worker === "undefined") {
+    state.workerActive = false;
+    window.__celFillWorkerActive = false;
+    return false;
+  }
+  try {
+    workerInst = new Worker("./worker.js", { type: "module" });
+    workerInst.onmessage = (ev) => {
+      const msg = ev.data;
+      if (!msg || typeof msg !== "object") return;
+      const p = workerPending.get(msg.id);
+      if (!p) return;
+      workerPending.delete(msg.id);
+      if (msg.type === "error") {
+        const err = new Error(msg.message || "Worker error");
+        err.name = msg.name || "Error";
+        p.reject(err);
+      } else {
+        p.resolve(msg);
+      }
+    };
+    workerInst.onerror = (err) => {
+      console.warn("cel-fill Web Worker error; using main-thread WASM:", err?.message || err);
+      teardownWorker();
+    };
+    const res = await workerCall({ type: "init" });
+    state.workerActive = true;
+    window.__celFillWorkerActive = true;
+    return res.backend === "wasm";
+  } catch (err) {
+    console.warn("cel-fill Web Worker unavailable; using main-thread WASM:", err);
+    teardownWorker();
+    return false;
+  }
+}
+
+function isDeterministicCoreError(err) {
+  return err && (err.name === "RangeError" || err.name === "TypeError");
+}
+
+function sanitizeFilename(name) {
+  const cleaned = String(name || "")
+    .replace(/[<>:"/\\|?*\x00-\x1f]+/g, "_")
+    .replace(/^\.+/, "")
+    .trim();
+  return cleaned || "cel-fill";
+}
+
+function isSafeHttpUrl(raw) {
+  try {
+    const u = new URL(String(raw || ""), window.location.href);
+    return u.protocol === "https:" || u.protocol === "http:";
+  } catch (_) {
+    return false;
+  }
+}
 
 let toastTimer = 0;
 function showToast(msg, ms = 1800) {
@@ -131,10 +268,47 @@ function clonePalette(pal) {
   return pal.map((s) => ({ ...s }));
 }
 
+function cloneBarriers(barriers) {
+  const out = new Map();
+  for (const [f, strokes] of barriers) {
+    if (strokes.length === 0) continue;
+    out.set(
+      f,
+      strokes.map((st) => ({ points: st.points.map(([x, y]) => [x, y]) }))
+    );
+  }
+  return out;
+}
+
+function barriersFrameEqual(a, b) {
+  const sa = a || [];
+  const sb = b || [];
+  if (sa.length !== sb.length) return false;
+  for (let i = 0; i < sa.length; i++) {
+    const pa = sa[i].points;
+    const pb = sb[i].points;
+    if (pa.length !== pb.length) return false;
+    for (let j = 0; j < pa.length; j++) {
+      if (pa[j][0] !== pb[j][0] || pa[j][1] !== pb[j][1]) return false;
+    }
+  }
+  return true;
+}
+
+function changedBarrierFrames(mapA, mapB) {
+  const keys = new Set([...mapA.keys(), ...mapB.keys()]);
+  const diff = [];
+  for (const k of keys) {
+    if (!barriersFrameEqual(mapA.get(k), mapB.get(k))) diff.push(k);
+  }
+  return diff;
+}
+
 function captureHistorySnapshot() {
   return {
     anchors: cloneAnchors(state.anchors),
     palette: clonePalette(state.palette),
+    barriers: cloneBarriers(state.barriers),
   };
 }
 
@@ -168,6 +342,50 @@ function isPaletteModified() {
   return false;
 }
 
+function getCelShadowOptions() {
+  if (!state.celShadow.enabled) return null;
+  return {
+    enabled: true,
+    lightX: state.celShadow.lightX,
+    lightY: state.celShadow.lightY,
+    widthPx: state.celShadow.widthPx,
+    softness: state.celShadow.softness,
+    opacity: state.celShadow.opacity,
+    tintHex: state.celShadow.tintHex,
+  };
+}
+
+function countAllBarriers() {
+  let tot = 0;
+  for (const [, st] of state.barriers) tot += st.length;
+  return tot;
+}
+
+function cancelActiveBarrier() {
+  state.activeBarrierStroke = null;
+  state.barrierPointerId = null;
+}
+
+function syncToolUI() {
+  const isBar = state.tool === "barrier";
+  els.toolPaintBtn.setAttribute("aria-checked", String(!isBar));
+  els.toolBarrierBtn.setAttribute("aria-checked", String(isBar));
+  els.toolToggleMobile.setAttribute("aria-pressed", String(isBar));
+  els.canvas.classList.toggle("barrier-mode", isBar);
+  const frameBars = state.barriers.get(state.currentFrame)?.length ?? 0;
+  els.clearBarriersBtn.hidden = frameBars === 0;
+  els.clearBarriersBtnMobile.hidden = frameBars === 0;
+}
+
+function setTool(nextTool) {
+  cancelActiveBarrier();
+  state.tool = nextTool === "barrier" ? "barrier" : "paint";
+  state.hoverRid = -1;
+  syncToolUI();
+  updateStatsGlobal();
+  renderCanvas();
+}
+
 function syncStyleColorUI() {
   const sw = state.palette.find((s) => s.id === state.activeSwatchId);
   if (!sw) {
@@ -199,7 +417,8 @@ function updateActiveSwatchUI() {
   syncStyleColorUI();
 }
 
-function selectActiveSwatch(nextId) {
+function selectActiveSwatch(nextId, keepTool = false) {
+  if (!keepTool && state.tool === "barrier") setTool("paint");
   if (state.activeSwatchId === nextId) {
     state.recolorDragActive = null;
     return;
@@ -212,10 +431,19 @@ function updateStatsGlobal() {
   if (!state.cache) return;
   window.__celFillStats = {
     backend: getActiveBackend().name,
+    workerActive: state.workerActive,
     analyzeMsPerFrame: Number(state.lastAnalyzeMsPerFrame.toFixed(2)),
     rippleMs: Number(state.lastRippleMs.toFixed(2)),
     recolorMs: Number(state.lastRecolorMs.toFixed(2)),
+    barrierUpdateMs: Number(state.lastBarrierUpdateMs.toFixed(2)),
+    shadowMs: Number(state.lastShadowMs.toFixed(2)),
+    celShadowEnabled: state.celShadow.enabled,
+    tool: state.tool,
+    barrierCount: countAllBarriers(),
     paletteRev: state.paletteRev,
+    currentFrame: state.currentFrame,
+    fps: state.fps,
+    playing: state.playing,
     frames: state.cache.frames.length,
     width: state.width,
     height: state.height,
@@ -240,13 +468,11 @@ function applyLinkedPaletteColor(swatchId, nextHex, isCommit = false) {
   if (!sw) return;
   const curHex = normalizeHex6(sw.hex) || sw.hex.toLowerCase();
 
-  // If a drag is active for a different swatch, finalize it cleanly first
   if (state.recolorDragActive && state.recolorDragActive.swatchId !== swatchId) {
     state.recolorDragActive = null;
   }
 
   if (curHex !== normalized) {
-    // Push baseline undo entry on first drag tick so Undo works immediately even without a change event!
     if (!state.recolorDragActive) {
       pushUndoSnapshot();
       state.recolorDragActive = { swatchId, origHex: curHex };
@@ -268,7 +494,6 @@ function applyLinkedPaletteColor(swatchId, nextHex, isCommit = false) {
     state.recolorDragActive = null;
     if (active && active.swatchId === swatchId) {
       if ((normalizeHex6(sw.hex) || sw.hex.toLowerCase()) === active.origHex) {
-        // User dragged away and returned to original hex before releasing -> drop no-op undo entry
         state.undoStack.pop();
         syncHistoryButtons();
       } else {
@@ -328,7 +553,41 @@ function findUncertainFrames() {
   return scored;
 }
 
-// Cached base pixels for current frame (avoids full W*H loop on desktop mouse hover!)
+// Per-frame cel-shadow LRU cache (capped at MAX_SHADOW_CACHE_ENTRIES frames)
+let shadowCacheKey = "";
+const shadowAlphaCache = new Map();
+
+function getFrameShadowAlpha(t) {
+  if (!state.celShadow.enabled || !state.result || !state.cache) return null;
+  const cs = state.celShadow;
+  const key = `${state.resultRev}|${cs.lightX.toFixed(4)}|${cs.lightY.toFixed(4)}|${cs.widthPx}|${cs.softness}`;
+  if (shadowCacheKey !== key) {
+    shadowAlphaCache.clear();
+    shadowCacheKey = key;
+  }
+  let sh = shadowAlphaCache.get(t);
+  if (sh) {
+    shadowAlphaCache.delete(t);
+    shadowAlphaCache.set(t, sh);
+    return sh;
+  }
+  const t0 = performance.now();
+  const lbl = state.result.renderFrame(t);
+  sh = computeCelShadow(lbl, state.width, state.height, {
+    lightX: cs.lightX,
+    lightY: cs.lightY,
+    widthPx: cs.widthPx,
+    softness: cs.softness,
+  });
+  state.lastShadowMs = performance.now() - t0;
+  shadowAlphaCache.set(t, sh);
+  if (shadowAlphaCache.size > MAX_SHADOW_CACHE_ENTRIES) {
+    const oldestKey = shadowAlphaCache.keys().next().value;
+    if (oldestKey !== undefined) shadowAlphaCache.delete(oldestKey);
+  }
+  return sh;
+}
+
 let baseFrameKey = "";
 let basePixels = null;
 let imgDataCache = null;
@@ -337,17 +596,28 @@ function invalidateFrameRenderCache() {
   baseFrameKey = "";
 }
 
+function syncTransportButtons() {
+  const singleFrame = !state.cache || state.cache.frames.length <= 1;
+  els.playBtn.disabled = singleFrame;
+  els.prevBtn.disabled = singleFrame;
+  els.nextBtn.disabled = singleFrame;
+}
+
 function runPropagation() {
   if (!state.cache) return;
   state.edits = projectAnchorsToEdits();
   const t0 = performance.now();
   state.result = propagateLabels(state.cache, state.edits);
   state.lastRippleMs = performance.now() - t0;
+  state.resultRev++;
+  shadowAlphaCache.clear();
   invalidateFrameRenderCache();
-  updateStatsGlobal();
   updateConfidenceJump();
+  syncToolUI();
+  syncTransportButtons();
   renderTimeline();
   renderCanvas();
+  updateStatsGlobal();
 }
 
 function updateConfidenceJump() {
@@ -359,6 +629,141 @@ function updateConfidenceJump() {
   } else {
     els.jumpConfBtn.hidden = true;
   }
+}
+
+function drawLightPuck() {
+  const c = els.lightPuck;
+  const W = c.width;
+  const H = c.height;
+  const cx = W * 0.5;
+  const cy = H * 0.5;
+  const outerR = 52;
+  const sphereR = 23;
+  const lx = state.celShadow.lightX;
+  const ly = state.celShadow.lightY;
+  const active = state.celShadow.enabled;
+
+  puckCtx.clearRect(0, 0, W, H);
+
+  puckCtx.save();
+  puckCtx.beginPath();
+  puckCtx.arc(cx, cy, outerR, 0, Math.PI * 2);
+  puckCtx.fillStyle = "#12151d";
+  puckCtx.fill();
+  puckCtx.lineWidth = 1.5;
+  puckCtx.strokeStyle = active ? "rgba(59, 130, 246, 0.55)" : "#2a2f3d";
+  puckCtx.stroke();
+
+  puckCtx.strokeStyle = "rgba(147, 155, 176, 0.16)";
+  puckCtx.lineWidth = 1;
+  puckCtx.beginPath();
+  puckCtx.moveTo(cx - outerR + 6, cy);
+  puckCtx.lineTo(cx + outerR - 6, cy);
+  puckCtx.moveTo(cx, cy - outerR + 6);
+  puckCtx.lineTo(cx, cy + outerR - 6);
+  puckCtx.stroke();
+  puckCtx.beginPath();
+  puckCtx.arc(cx, cy, 38, 0, Math.PI * 2);
+  puckCtx.stroke();
+
+  const [tr, tg, tb] = hexToRgb(state.celShadow.tintHex);
+  const op = state.celShadow.opacity;
+  const baseR = 238;
+  const baseG = 216;
+  const baseB = 198;
+  const shR = Math.round(baseR * (1 - op) + ((baseR * tr) / 255) * op);
+  const shG = Math.round(baseG * (1 - op) + ((baseG * tg) / 255) * op);
+  const shB = Math.round(baseB * (1 - op) + ((baseB * tb) / 255) * op);
+
+  puckCtx.beginPath();
+  puckCtx.arc(cx, cy, sphereR, 0, Math.PI * 2);
+  puckCtx.fillStyle = `rgb(${shR}, ${shG}, ${shB})`;
+  puckCtx.fill();
+
+  puckCtx.save();
+  puckCtx.beginPath();
+  puckCtx.arc(cx, cy, sphereR, 0, Math.PI * 2);
+  puckCtx.clip();
+  puckCtx.beginPath();
+  puckCtx.arc(cx + lx * 8.5, cy + ly * 8.5, sphereR * 0.92, 0, Math.PI * 2);
+  puckCtx.fillStyle = `rgb(${baseR}, ${baseG}, ${baseB})`;
+  puckCtx.fill();
+  puckCtx.restore();
+
+  puckCtx.beginPath();
+  puckCtx.arc(cx, cy, sphereR, 0, Math.PI * 2);
+  puckCtx.strokeStyle = "rgba(18, 18, 24, 0.7)";
+  puckCtx.lineWidth = 1.5;
+  puckCtx.stroke();
+
+  const hx = cx + lx * 40;
+  const hy = cy + ly * 40;
+  puckCtx.beginPath();
+  puckCtx.moveTo(cx + lx * (sphereR + 2), cy + ly * (sphereR + 2));
+  puckCtx.lineTo(cx + lx * 32, cy + ly * 32);
+  puckCtx.strokeStyle = active ? "rgba(251, 191, 36, 0.78)" : "rgba(147, 155, 176, 0.45)";
+  puckCtx.lineWidth = 2;
+  puckCtx.stroke();
+
+  puckCtx.beginPath();
+  puckCtx.arc(hx, hy, 7.5, 0, Math.PI * 2);
+  puckCtx.fillStyle = active ? "#fbbf24" : "#64748b";
+  puckCtx.fill();
+  puckCtx.lineWidth = 2;
+  puckCtx.strokeStyle = "#ffffff";
+  puckCtx.stroke();
+  puckCtx.restore();
+
+  const deg = Math.round((Math.atan2(ly, lx) * 180) / Math.PI);
+  const degTxt = `${deg}°`;
+  els.lightAngleVal.textContent = degTxt;
+  els.lightPuck.setAttribute("aria-valuenow", String(deg));
+  els.lightPuck.setAttribute("aria-valuetext", degTxt);
+}
+
+function syncShadowUI() {
+  const cs = state.celShadow;
+  els.shadowBtn.setAttribute("aria-pressed", String(cs.enabled));
+  els.shadowEnabledBtn.setAttribute("aria-pressed", String(cs.enabled));
+  els.shadowEnabledBtn.textContent = cs.enabled ? "On" : "Off";
+  els.shadowWidthSlider.value = String(cs.widthPx);
+  els.shadowWidthVal.textContent = `${cs.widthPx}px`;
+  const pct = Math.round(cs.opacity * 100);
+  els.shadowOpacitySlider.value = String(pct);
+  els.shadowOpacityVal.textContent = `${pct}%`;
+  for (const btn of els.shadowMenu.querySelectorAll("[data-shadow-tint]")) {
+    btn.setAttribute("aria-checked", String(btn.dataset.shadowTint.toLowerCase() === cs.tintHex.toLowerCase()));
+  }
+  drawLightPuck();
+}
+
+let shadowRenderRaf = 0;
+function scheduleShadowRender() {
+  if (shadowRenderRaf) return;
+  shadowRenderRaf = window.requestAnimationFrame(() => {
+    shadowRenderRaf = 0;
+    invalidateFrameRenderCache();
+    renderCanvas();
+    updateStatsGlobal();
+  });
+}
+
+function setLightDirectionFromVector(dx, dy) {
+  const len = Math.hypot(dx, dy);
+  if (!Number.isFinite(len) || len < 1e-4) return;
+  state.celShadow.lightX = dx / len;
+  state.celShadow.lightY = dy / len;
+  if (!state.celShadow.enabled) state.celShadow.enabled = true;
+  syncShadowUI();
+  scheduleShadowRender();
+}
+
+function toggleCelShadow(forceState) {
+  state.celShadow.enabled = typeof forceState === "boolean" ? forceState : !state.celShadow.enabled;
+  syncShadowUI();
+  invalidateFrameRenderCache();
+  renderCanvas();
+  updateStatsGlobal();
 }
 
 function renderPalette() {
@@ -394,7 +799,6 @@ function renderPalette() {
     els.paletteRow.appendChild(btn);
   }
 
-  // Eraser (background = 0)
   const erase = document.createElement("button");
   erase.type = "button";
   erase.className = "swatch-btn";
@@ -414,7 +818,6 @@ function renderPalette() {
   });
   els.paletteRow.appendChild(erase);
 
-  // Add custom swatch
   const wrap = document.createElement("div");
   wrap.className = "add-swatch-wrap";
   const addBtn = document.createElement("button");
@@ -467,7 +870,9 @@ function renderTimeline() {
     const pill = els.framesStrip.children[t];
     pill.setAttribute("aria-selected", String(t === state.currentFrame));
     const hasKey = (state.edits.get(t)?.size ?? 0) > 0;
+    const hasBar = (state.barriers.get(t)?.length ?? 0) > 0;
     pill.classList.toggle("has-key", hasKey);
+    pill.classList.toggle("has-barrier", hasBar);
     pill.classList.toggle("low-conf", uncSet.has(t));
   }
 }
@@ -479,6 +884,7 @@ function rebuildBaseFramePixels(t) {
   if (!basePixels || basePixels.length !== N * 4) {
     basePixels = new Uint8ClampedArray(N * 4);
   }
+  const T = state.cache.frames.length;
   const frame = state.cache.frames[t];
   const rm = frame.regionMap;
   const ink = frame.inkAlpha;
@@ -486,8 +892,13 @@ function rebuildBaseFramePixels(t) {
   const rConf = state.result.regionConf[t];
   const pal = state.swatchRgbMap;
   const prevInk = state.showOnion && t > 0 ? state.cache.frames[t - 1].inkAlpha : null;
+  const nextInk = state.showOnion && t + 1 < T ? state.cache.frames[t + 1].inkAlpha : null;
   const showConf = state.showConf;
   const checker = state.checkerBg;
+
+  const shAlpha = getFrameShadowAlpha(t);
+  const shOp = state.celShadow.opacity;
+  const [tr, tg, tb] = shAlpha ? hexToRgb(state.celShadow.tintHex) : [0, 0, 0];
 
   for (let i = 0; i < N; i++) {
     const rid = rm[i];
@@ -505,11 +916,17 @@ function rebuildBaseFramePixels(t) {
       r = rgb[0];
       g = rgb[1];
       b = rgb[2];
+      if (shAlpha && shAlpha[i] > 0 && shOp > 0) {
+        const m = (shAlpha[i] / 255) * shOp;
+        const invM = 1 - m;
+        r = Math.floor(r * invM + ((r * tr) / 255) * m + 0.5);
+        g = Math.floor(g * invM + ((g * tg) / 255) * m + 0.5);
+        b = Math.floor(b * invM + ((b * tb) / 255) * m + 0.5);
+      }
     } else if (checker) {
       alpha = 0;
     }
 
-    // Electric magenta heatmap tint pops cleanly against warm skin, orange scarves, and red posts
     if (showConf && rid > 0 && frame.regions[rid].area >= MIN_TRIAGE_AREA && rConf[rid] < LOW_CONF_THRESH) {
       const tint = Math.min(0.68, 0.42 + (LOW_CONF_THRESH - rConf[rid]) * 2.0);
       r = Math.round(r * (1 - tint) + 236 * tint);
@@ -518,9 +935,9 @@ function rebuildBaseFramePixels(t) {
       alpha = 255;
     }
 
-    // Previous-frame onion skin cyan-blue ghost
+    // Dual animator onion skin: previous frame cyan-blue (#3b82f6), next frame mint-emerald (#10b981)
     if (prevInk && prevInk[i] > 28) {
-      const oa = (prevInk[i] / 255) * 0.32;
+      const oa = (prevInk[i] / 255) * 0.3;
       if (alpha === 0) {
         r = 59;
         g = 130;
@@ -530,6 +947,19 @@ function rebuildBaseFramePixels(t) {
         r = Math.round(r * (1 - oa) + 59 * oa);
         g = Math.round(g * (1 - oa) + 130 * oa);
         b = Math.round(b * (1 - oa) + 246 * oa);
+      }
+    }
+    if (nextInk && nextInk[i] > 28) {
+      const oa = (nextInk[i] / 255) * 0.24;
+      if (alpha === 0) {
+        r = 16;
+        g = 185;
+        b = 129;
+        alpha = Math.round(oa * 255);
+      } else {
+        r = Math.round(r * (1 - oa) + 16 * oa);
+        g = Math.round(g * (1 - oa) + 185 * oa);
+        b = Math.round(b * (1 - oa) + 129 * oa);
       }
     }
 
@@ -542,9 +972,9 @@ function rebuildBaseFramePixels(t) {
         alpha = ia;
       } else {
         const inv = 1 - a;
-        r = Math.round(r * inv + 18 * a);
-        g = Math.round(g * inv + 18 * a);
-        b = Math.round(b * inv + 24 * a);
+        r = Math.floor(r * inv + 18 * a + 0.5);
+        g = Math.floor(g * inv + 18 * a + 0.5);
+        b = Math.floor(b * inv + 24 * a + 0.5);
       }
     }
 
@@ -555,9 +985,46 @@ function rebuildBaseFramePixels(t) {
   }
 }
 
+function drawBarrierGuides(t) {
+  if (state.playing) return;
+  const saved = state.barriers.get(t) || [];
+  const active = state.activeBarrierStroke;
+  if (saved.length === 0 && !active) return;
+
+  const isBarTool = state.tool === "barrier";
+  ctx.save();
+  ctx.lineCap = "round";
+  ctx.lineJoin = "round";
+
+  const drawPoly = (pts, live) => {
+    if (!pts || pts.length === 0) return;
+    ctx.beginPath();
+    ctx.moveTo(pts[0][0], pts[0][1]);
+    if (pts.length === 1) {
+      ctx.lineTo(pts[0][0] + 0.5, pts[0][1] + 0.5);
+    } else {
+      for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i][0], pts[i][1]);
+    }
+    ctx.setLineDash([]);
+    ctx.strokeStyle = live ? "rgba(15, 23, 42, 0.85)" : isBarTool ? "rgba(15, 23, 42, 0.65)" : "rgba(15, 23, 42, 0.35)";
+    ctx.lineWidth = live ? 4.2 : 3.4;
+    ctx.stroke();
+
+    ctx.setLineDash(live ? [6, 4] : [5, 4]);
+    ctx.strokeStyle = live ? "#38bdf8" : isBarTool ? "rgba(56, 189, 248, 0.92)" : "rgba(56, 189, 248, 0.55)";
+    ctx.lineWidth = live ? 2.2 : 1.7;
+    ctx.stroke();
+  };
+
+  for (const st of saved) drawPoly(st.points, false);
+  if (active) drawPoly(active, true);
+  ctx.restore();
+}
+
 function renderCanvas() {
   if (!state.cache || !state.result) return;
   const t = state.currentFrame;
+  if (t < 0 || t >= state.cache.frames.length) return;
   const W = state.width;
   const H = state.height;
   if (els.canvas.width !== W || els.canvas.height !== H) {
@@ -569,7 +1036,11 @@ function renderCanvas() {
   }
   if (!imgDataCache) imgDataCache = ctx.createImageData(W, H);
 
-  const key = `${t}|${state.showOnion}|${state.showConf}|${state.checkerBg}|${state.palette.length}|${state.paletteRev}`;
+  const cs = state.celShadow;
+  const shKey = cs.enabled
+    ? `1|${cs.lightX.toFixed(4)}|${cs.lightY.toFixed(4)}|${cs.widthPx}|${cs.opacity.toFixed(3)}|${cs.tintHex}`
+    : "0";
+  const key = `${t}|${state.resultRev}|${state.showOnion}|${state.showConf}|${state.checkerBg}|${state.palette.length}|${state.paletteRev}|${shKey}`;
   if (baseFrameKey !== key) {
     rebuildBaseFramePixels(t);
     baseFrameKey = key;
@@ -578,9 +1049,8 @@ function renderCanvas() {
   const data = imgDataCache.data;
   data.set(basePixels);
 
-  // Fast localized bbox hover highlight (touches only hovered region bbox, zero 1080p stutter!)
   const frame = state.cache.frames[t];
-  if (state.hoverRid > 0 && state.hoverRid < frame.nRegions) {
+  if (state.tool === "paint" && state.hoverRid > 0 && state.hoverRid < frame.nRegions) {
     const reg = frame.regions[state.hoverRid];
     const [x0, y0, x1, y1] = reg.bbox;
     const rm = frame.regionMap;
@@ -590,18 +1060,24 @@ function renderCanvas() {
       for (let x = x0; x <= x1; x++) {
         if (rm[row + x] === rid) {
           const off = (row + x) << 2;
-          data[off] = Math.round(data[off] * 0.85 + 59 * 0.15);
-          data[off + 1] = Math.round(data[off + 1] * 0.85 + 130 * 0.15);
-          data[off + 2] = Math.round(data[off + 2] * 0.85 + 246 * 0.15);
-          data[off + 3] = 255;
+          if (data[off + 3] === 0) {
+            data[off] = 59;
+            data[off + 1] = 130;
+            data[off + 2] = 246;
+            data[off + 3] = 48;
+          } else {
+            data[off] = Math.round(data[off] * 0.85 + 59 * 0.15);
+            data[off + 1] = Math.round(data[off + 1] * 0.85 + 130 * 0.15);
+            data[off + 2] = Math.round(data[off + 2] * 0.85 + 246 * 0.15);
+          }
         }
       }
     }
   }
 
   ctx.putImageData(imgDataCache, 0, 0);
+  drawBarrierGuides(t);
 
-  // High-contrast dual-stroke cyan/white focus ring on largest uncertain region
   if (state.showConf) {
     const rConf = state.result.regionConf[t];
     let worstR = -1;
@@ -651,13 +1127,18 @@ function setZoom(nextZoom) {
 
 function setFrame(t) {
   if (!state.cache) return;
+  cancelActiveBarrier();
   const T = state.cache.frames.length;
   state.currentFrame = ((t % T) + T) % T;
   state.hoverRid = -1;
+  syncToolUI();
   renderTimeline();
   renderCanvas();
-  const pill = els.framesStrip.children[state.currentFrame];
-  if (pill) pill.scrollIntoView({ block: "nearest", inline: "nearest" });
+  updateStatsGlobal();
+  if (!state.playing) {
+    const pill = els.framesStrip.children[state.currentFrame];
+    if (pill) pill.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }
 }
 
 function syncHistoryButtons() {
@@ -676,25 +1157,55 @@ function pushUndoSnapshot() {
   syncHistoryButtons();
 }
 
+/** Exact object-fit: contain rendered content rect so portrait/tall images map 1:1. */
+function getCanvasContentRect() {
+  const rect = els.canvas.getBoundingClientRect();
+  if (rect.width <= 0 || rect.height <= 0 || state.width <= 0 || state.height <= 0) return null;
+  const boxAr = rect.width / rect.height;
+  const imgAr = state.width / state.height;
+  let drawW = rect.width;
+  let drawH = rect.height;
+  let offX = 0;
+  let offY = 0;
+  if (boxAr > imgAr) {
+    drawW = rect.height * imgAr;
+    offX = (rect.width - drawW) * 0.5;
+  } else if (boxAr < imgAr) {
+    drawH = rect.width / imgAr;
+    offY = (rect.height - drawH) * 0.5;
+  }
+  return { left: rect.left + offX, top: rect.top + offY, width: drawW, height: drawH };
+}
+
+function clientToCanvasXY(clientX, clientY, clamp = true) {
+  const cr = getCanvasContentRect();
+  if (!cr || cr.width <= 0 || cr.height <= 0) return null;
+  const fx = ((clientX - cr.left) / cr.width) * state.width;
+  const fy = ((clientY - cr.top) / cr.height) * state.height;
+  if (!Number.isFinite(fx) || !Number.isFinite(fy)) return null;
+  const x = Math.floor(fx);
+  const y = Math.floor(fy);
+  if (!clamp && (x < 0 || x >= state.width || y < 0 || y >= state.height)) return null;
+  return [Math.max(0, Math.min(state.width - 1, x)), Math.max(0, Math.min(state.height - 1, y))];
+}
+
 function paintAtCanvasPoint(clientX, clientY, eyedropper = false) {
   if (!state.cache || !state.result) return;
   state.recolorDragActive = null;
-  const rect = els.canvas.getBoundingClientRect();
-  const x = Math.floor(((clientX - rect.left) / rect.width) * state.width);
-  const y = Math.floor(((clientY - rect.top) / rect.height) * state.height);
-  if (x < 0 || x >= state.width || y < 0 || y >= state.height) return;
+  const pt = clientToCanvasXY(clientX, clientY, false);
+  if (!pt) return;
+  const [x, y] = pt;
 
   const t = state.currentFrame;
   const rid = state.cache.frames[t].regionMap[y * state.width + x];
   if (rid <= 0) return;
 
   if (eyedropper) {
-    selectActiveSwatch(state.result.regionLabels[t][rid]);
+    selectActiveSwatch(state.result.regionLabels[t][rid], true);
     return;
   }
 
   pushUndoSnapshot();
-  // Replace any prior anchor inside the same region on the same frame to keep anchors lean
   const rm = state.cache.frames[t].regionMap;
   const W = state.width;
   state.anchors = state.anchors.filter((a) => !(a.frame === t && rm[a.y * W + a.x] === rid));
@@ -702,14 +1213,159 @@ function paintAtCanvasPoint(clientX, clientY, eyedropper = false) {
   runPropagation();
 }
 
-function analyzeCurrentSequence() {
-  if (state.lineGrays.length === 0) return;
+function buildBarrierMasksEntries(barriers, width, height) {
+  const entries = [];
+  for (const [f, strokes] of barriers) {
+    if (!strokes || strokes.length === 0) continue;
+    entries.push([f, rasterizeBarrierStrokes(strokes, width, height)]);
+  }
+  return entries;
+}
+
+async function runAnalyzeOnData(lineGrays, width, height, gapPx, barriers) {
+  const barrierEntries = buildBarrierMasksEntries(barriers, width, height);
+  if (state.workerActive && workerInst) {
+    if (width * height * lineGrays.length >= 6_000_000) {
+      showToast(`Analyzing ${lineGrays.length}f…`, 15000);
+    }
+    try {
+      const graysCopy = lineGrays.map((g) => g.slice());
+      const transfer = graysCopy.map((g) => g.buffer);
+      for (const [, m] of barrierEntries) transfer.push(m.buffer);
+      const res = await workerCall(
+        { type: "analyzeShot", lineGrays: graysCopy, width, height, maxGapPx: gapPx, barrierMasks: barrierEntries },
+        transfer
+      );
+      return { cache: res.cache, msPerFrame: res.elapsedMs / lineGrays.length };
+    } catch (err) {
+      if (isDeterministicCoreError(err)) throw err;
+      console.warn("Worker analyzeShot failed; falling back to main thread:", err);
+      teardownWorker();
+    }
+  }
   const t0 = performance.now();
-  state.cache = analyzeShot(state.lineGrays, state.width, state.height, {
-    maxGapPx: state.gapPx,
-  });
-  state.lastAnalyzeMsPerFrame = (performance.now() - t0) / state.lineGrays.length;
+  const bmap = barrierEntries.length > 0 ? new Map(barrierEntries) : undefined;
+  const cache = analyzeShot(lineGrays, width, height, { maxGapPx: gapPx, barrierMasks: bmap });
+  return { cache, msPerFrame: (performance.now() - t0) / lineGrays.length };
+}
+
+async function analyzeCurrentSequence() {
+  if (state.lineGrays.length === 0) return false;
+  stopPlayback();
+  const shotTok = ++state.shotToken;
+  const res = await runAnalyzeOnData(state.lineGrays, state.width, state.height, state.gapPx, state.barriers);
+  if (shotTok !== state.shotToken) return false;
+  state.cache = res.cache;
+  state.lastAnalyzeMsPerFrame = res.msPerFrame;
   runPropagation();
+  return true;
+}
+
+function patchCacheFromBatch(deltas, objRelockGeom) {
+  const c = state.cache;
+  const frames = c.frames.slice();
+  const fwdEdges = c.fwdEdges.slice();
+  const bwdEdges = c.bwdEdges.slice();
+  const fwdIn = c.fwdIn.slice();
+  const bwdIn = c.bwdIn.slice();
+  for (const d of deltas) {
+    const idx = d.frameIdx;
+    frames[idx] = d.frame;
+    fwdEdges[idx] = d.curFwdEdges;
+    bwdEdges[idx] = d.curBwdEdges;
+    fwdIn[idx] = d.curFwdIn;
+    bwdIn[idx] = d.curBwdIn;
+    if (idx > 0 && d.prevFwdEdges !== null) {
+      fwdEdges[idx - 1] = d.prevFwdEdges;
+      bwdIn[idx - 1] = d.prevBwdIn;
+    }
+    if (idx < frames.length - 1 && d.nextBwdEdges !== null) {
+      bwdEdges[idx + 1] = d.nextBwdEdges;
+      fwdIn[idx + 1] = d.nextFwdIn;
+    }
+  }
+  state.cache = {
+    ...c,
+    frames,
+    fwdEdges,
+    bwdEdges,
+    fwdIn,
+    bwdIn,
+    objRelockGeom,
+  };
+}
+
+/**
+ * Serialized barrier-update queue: every batchUpdateFrames sent to the worker
+ * for the active shotToken is applied FIFO to state.cache so main-thread and
+ * workerCache can NEVER desync under rapid strokes, Undo, Redo, or Reset.
+ */
+function enqueueBarrierFramesUpdate(frameIdxs, announceLabel = null) {
+  const shotTok = state.shotToken;
+  const uniqueFrames = Array.from(new Set(frameIdxs)).filter(
+    (idx) => idx >= 0 && idx < state.lineGrays.length
+  );
+  if (uniqueFrames.length === 0) return Promise.resolve();
+
+  const job = async () => {
+    if (shotTok !== state.shotToken || !state.cache) return;
+    const tStart = performance.now();
+    const updates = uniqueFrames.map((idx) => {
+      const strokes = state.barriers.get(idx) || [];
+      return {
+        frameIdx: idx,
+        lineGray: state.lineGrays[idx].slice(),
+        barrierMask: strokes.length > 0 ? rasterizeBarrierStrokes(strokes, state.width, state.height) : null,
+      };
+    });
+
+    if (state.workerActive && workerInst) {
+      try {
+        const transfer = [];
+        for (const u of updates) {
+          transfer.push(u.lineGray.buffer);
+          if (u.barrierMask) transfer.push(u.barrierMask.buffer);
+        }
+        const res = await workerCall(
+          { type: "batchUpdateFrames", updates, maxGapPx: state.gapPx },
+          transfer
+        );
+        if (shotTok !== state.shotToken || !state.cache) return;
+        patchCacheFromBatch(res.deltas, res.objRelockGeom);
+        state.lastBarrierUpdateMs = performance.now() - tStart;
+        runPropagation();
+        if (announceLabel) {
+          showToast(`${announceLabel} · ${(state.lastBarrierUpdateMs + state.lastRippleMs).toFixed(1)}ms`, 1800);
+        }
+        return;
+      } catch (err) {
+        if (shotTok !== state.shotToken) return;
+        if (isDeterministicCoreError(err)) {
+          showToast(`Barrier error: ${err.message}`, 3200);
+          return;
+        }
+        console.warn("Worker batchUpdateFrames failed; falling back to main thread:", err);
+        teardownWorker();
+      }
+    }
+
+    for (const idx of uniqueFrames) {
+      const strokes = state.barriers.get(idx) || [];
+      const bmask = strokes.length > 0 ? rasterizeBarrierStrokes(strokes, state.width, state.height) : null;
+      state.cache = updateFrameInShot(state.cache, idx, state.lineGrays[idx], {
+        maxGapPx: state.gapPx,
+        barrierMask: bmask,
+      });
+    }
+    state.lastBarrierUpdateMs = performance.now() - tStart;
+    runPropagation();
+    if (announceLabel) {
+      showToast(`${announceLabel} · ${(state.lastBarrierUpdateMs + state.lastRippleMs).toFixed(1)}ms`, 1800);
+    }
+  };
+
+  barrierQueue = barrierQueue.then(job, job);
+  return barrierQueue;
 }
 
 async function loadImageElement(src) {
@@ -735,7 +1391,7 @@ function rgbaToWhiteCompositedGray(rgba, W, H) {
 async function loadDemo(demo) {
   const token = ++state.loadToken;
   stopPlayback();
-  setZoom(1);
+  cancelActiveBarrier();
 
   const img = await loadImageElement(`./${demo.sheet}`);
   if (token !== state.loadToken) return;
@@ -754,12 +1410,23 @@ async function loadDemo(demo) {
   }
   if (token !== state.loadToken) return;
 
+  const nextBarriers = new Map();
+  const analyzed = await runAnalyzeOnData(grays, demo.width, demo.height, demo.defaultGapPx, nextBarriers);
+  if (token !== state.loadToken) return;
+
+  // Atomic commit: state.width/height/palette/barriers/anchors/cache update together!
+  state.shotToken++;
+  setZoom(1);
   state.activeDemo = demo;
-  state.shotName = demo.id;
+  state.shotName = sanitizeFilename(demo.id);
+  const oldCust = els.demoSelect.querySelector('option[value="__upload__"]');
+  if (oldCust) oldCust.remove();
+  els.demoSelect.value = demo.id;
   state.width = demo.width;
   state.height = demo.height;
-  state.fps = demo.fps;
+  state.fps = demo.fps === 24 ? 24 : 12;
   state.gapPx = demo.defaultGapPx;
+  state.barriers = nextBarriers;
   state.palette = demo.palette.map((s) => ({ ...s }));
   state.defaultPalette = clonePalette(state.palette);
   state.paletteRev++;
@@ -776,11 +1443,15 @@ async function loadDemo(demo) {
   }));
   state.undoStack = [];
   state.redoStack = [];
+  state.cache = analyzed.cache;
+  state.lastAnalyzeMsPerFrame = analyzed.msPerFrame;
+
   syncHistoryButtons();
   syncGapUI();
+  syncToolUI();
   els.fpsBtn.textContent = `${state.fps}fps`;
   if (els.artCredit) {
-    if (demo.creditShort && demo.sourceUrl) {
+    if (demo.creditShort && isSafeHttpUrl(demo.sourceUrl)) {
       els.artCredit.textContent = demo.creditShort;
       els.artCredit.href = demo.sourceUrl;
       els.artCredit.title = demo.credit || demo.creditShort;
@@ -790,11 +1461,10 @@ async function loadDemo(demo) {
     }
   }
   renderPalette();
-  analyzeCurrentSequence();
+  runPropagation();
 }
 
 async function loadUploadedFiles(fileList) {
-  const token = ++state.loadToken;
   try {
     const files = Array.from(fileList)
       .filter((f) => f.type.startsWith("image/"))
@@ -804,8 +1474,9 @@ async function loadUploadedFiles(fileList) {
       return;
     }
 
+    const token = ++state.loadToken;
     stopPlayback();
-    setZoom(1);
+    cancelActiveBarrier();
 
     const bitmaps = [];
     for (const f of files) {
@@ -833,7 +1504,6 @@ async function loadUploadedFiles(fileList) {
       octx.fillStyle = "#ffffff";
       octx.fillRect(0, 0, W, H);
       if (im.naturalWidth !== W || im.naturalHeight !== H) {
-        // Aspect-preserving center fit (never distort mismatched frames)
         paddedCount++;
         const scale = Math.min(W / im.naturalWidth, H / im.naturalHeight);
         const dw = Math.round(im.naturalWidth * scale);
@@ -847,13 +1517,29 @@ async function loadUploadedFiles(fileList) {
     }
     if (token !== state.loadToken) return;
 
+    const nextBarriers = new Map();
+    const analyzed = await runAnalyzeOnData(grays, W, H, state.gapPx, nextBarriers);
+    if (token !== state.loadToken) return;
+
+    // Atomic commit after off-thread analysis finishes
+    state.shotToken++;
+    setZoom(1);
     state.activeDemo = null;
     if (els.artCredit) els.artCredit.hidden = true;
-    state.shotName = files[0].name.replace(/\.[^.]+$/, "");
+    state.shotName = sanitizeFilename(files[0].name.replace(/\.[^.]+$/, ""));
+    let custOpt = els.demoSelect.querySelector('option[value="__upload__"]');
+    if (!custOpt) {
+      custOpt = document.createElement("option");
+      custOpt.value = "__upload__";
+      els.demoSelect.appendChild(custOpt);
+    }
+    custOpt.textContent = `${state.shotName} (${grays.length}f)`;
+    els.demoSelect.value = "__upload__";
     state.width = W;
     state.height = H;
     state.lineGrays = grays;
     state.currentFrame = 0;
+    state.barriers = nextBarriers;
     state.palette = DEFAULT_UPLOAD_PALETTE.map((s) => ({ ...s }));
     state.defaultPalette = clonePalette(state.palette);
     state.paletteRev++;
@@ -863,9 +1549,13 @@ async function loadUploadedFiles(fileList) {
     state.anchors = [];
     state.undoStack = [];
     state.redoStack = [];
+    state.cache = analyzed.cache;
+    state.lastAnalyzeMsPerFrame = analyzed.msPerFrame;
+
     syncHistoryButtons();
+    syncToolUI();
     renderPalette();
-    analyzeCurrentSequence();
+    runPropagation();
 
     const suffix = paddedCount > 0 ? ` (${paddedCount} fitted to ${W}×${H})` : "";
     showToast(`Loaded ${grays.length}f · ${W}×${H}${suffix}`, 2400);
@@ -903,21 +1593,24 @@ function toggleConf() {
   renderCanvas();
 }
 
-function doUndo() {
-  if (state.undoStack.length === 0) return;
-  state.recolorDragActive = null;
-  state.redoStack.push(captureHistorySnapshot());
-  const snap = state.undoStack.pop();
+function restoreHistorySnapshot(snap) {
+  stopPlayback();
+  cancelActiveBarrier();
   const anchorsChanged = !anchorsEqual(snap.anchors, state.anchors);
+  const diffBarFrames = changedBarrierFrames(snap.barriers, state.barriers);
   state.anchors = snap.anchors;
   state.palette = snap.palette;
+  state.barriers = snap.barriers;
   state.paletteRev++;
   if (state.activeSwatchId !== 0 && !state.palette.some((s) => s.id === state.activeSwatchId)) {
     state.activeSwatchId = state.palette[0]?.id ?? 0;
   }
   syncHistoryButtons();
+  syncToolUI();
   renderPalette();
-  if (anchorsChanged) {
+  if (diffBarFrames.length > 0) {
+    void enqueueBarrierFramesUpdate(diffBarFrames, null);
+  } else if (anchorsChanged) {
     runPropagation();
   } else {
     invalidateFrameRenderCache();
@@ -926,27 +1619,20 @@ function doUndo() {
   }
 }
 
+function doUndo() {
+  if (state.undoStack.length === 0) return;
+  state.recolorDragActive = null;
+  state.redoStack.push(captureHistorySnapshot());
+  const snap = state.undoStack.pop();
+  restoreHistorySnapshot(snap);
+}
+
 function doRedo() {
   if (state.redoStack.length === 0) return;
   state.recolorDragActive = null;
   state.undoStack.push(captureHistorySnapshot());
   const snap = state.redoStack.pop();
-  const anchorsChanged = !anchorsEqual(snap.anchors, state.anchors);
-  state.anchors = snap.anchors;
-  state.palette = snap.palette;
-  state.paletteRev++;
-  if (state.activeSwatchId !== 0 && !state.palette.some((s) => s.id === state.activeSwatchId)) {
-    state.activeSwatchId = state.palette[0]?.id ?? 0;
-  }
-  syncHistoryButtons();
-  renderPalette();
-  if (anchorsChanged) {
-    runPropagation();
-  } else {
-    invalidateFrameRenderCache();
-    renderCanvas();
-    updateStatsGlobal();
-  }
+  restoreHistorySnapshot(snap);
 }
 
 function doResetPalette() {
@@ -968,19 +1654,60 @@ function doResetPalette() {
   showToast(`Palette reset (${state.lastRecolorMs.toFixed(1)}ms)`, 1800);
 }
 
-function doResetEdits() {
-  if (state.anchors.length === 0) return;
-  state.recolorDragActive = null;
+function doClearCurrentBarriers() {
+  const t = state.currentFrame;
+  if (!(state.barriers.get(t)?.length > 0)) return;
+  stopPlayback();
+  cancelActiveBarrier();
   pushUndoSnapshot();
-  state.anchors = [];
-  runPropagation();
+  state.barriers.delete(t);
+  syncToolUI();
+  void enqueueBarrierFramesUpdate([t], "Barriers cleared");
 }
 
+function doResetEdits() {
+  if (state.anchors.length === 0 && countAllBarriers() === 0) return;
+  stopPlayback();
+  cancelActiveBarrier();
+  state.recolorDragActive = null;
+  pushUndoSnapshot();
+  const hadBarFrames = Array.from(state.barriers.keys());
+  state.anchors = [];
+  state.barriers = new Map();
+  syncToolUI();
+  if (hadBarFrames.length > 0) {
+    void enqueueBarrierFramesUpdate(hadBarFrames, null);
+  } else {
+    runPropagation();
+  }
+}
+
+// Drift-free requestAnimationFrame 12 / 24 fps animator playback
 function stopPlayback() {
+  if (!state.playing) return;
   state.playing = false;
-  clearInterval(state.playTimer);
+  if (state.playRafId) {
+    window.cancelAnimationFrame(state.playRafId);
+    state.playRafId = 0;
+  }
   els.playBtn.setAttribute("aria-label", "Play");
   els.playIcon.innerHTML = `<path d="M7 5v14l12-7-12-7Z"/>`;
+  renderCanvas();
+  updateStatsGlobal();
+}
+
+function playStep(now) {
+  if (!state.playing || !state.cache) return;
+  const dt = Math.min(100, Math.max(0, now - state.playLastTs));
+  state.playLastTs = now;
+  state.playAccumMs += dt;
+  const frameDur = 1000 / state.fps;
+  if (state.playAccumMs >= frameDur) {
+    const steps = Math.floor(state.playAccumMs / frameDur);
+    state.playAccumMs -= steps * frameDur;
+    setFrame(state.currentFrame + steps);
+  }
+  state.playRafId = window.requestAnimationFrame(playStep);
 }
 
 function togglePlayback() {
@@ -989,23 +1716,30 @@ function togglePlayback() {
     stopPlayback();
     return;
   }
+  cancelActiveBarrier();
   state.playing = true;
+  state.playLastTs = performance.now();
+  state.playAccumMs = 0;
   els.playBtn.setAttribute("aria-label", "Pause");
   els.playIcon.innerHTML = `<rect x="6" y="5" width="4" height="14"/><rect x="14" y="5" width="4" height="14"/>`;
-  state.playTimer = window.setInterval(() => {
-    setFrame(state.currentFrame + 1);
-  }, Math.round(1000 / state.fps));
+  renderCanvas();
+  updateStatsGlobal();
+  state.playRafId = window.requestAnimationFrame(playStep);
 }
 
 function closeMenus(restoreFocus = false) {
   const wasExport = !els.exportMenu.hidden;
   const wasMore = !els.moreMenu.hidden;
+  const wasShadow = !els.shadowMenu.hidden;
   els.exportMenu.hidden = true;
   els.exportBtn.setAttribute("aria-expanded", "false");
   els.moreMenu.hidden = true;
   els.moreBtn.setAttribute("aria-expanded", "false");
+  els.shadowMenu.hidden = true;
+  els.shadowBtn.setAttribute("aria-expanded", "false");
   if (restoreFocus) {
     if (wasExport) els.exportBtn.focus();
+    else if (wasShadow) els.shadowBtn.focus();
     else if (wasMore) els.moreBtn.focus();
   }
 }
@@ -1024,17 +1758,25 @@ function triggerDownload(bytes, filename, mime) {
 
 async function handleExport(kind) {
   if (!state.cache || !state.result || state.exportBusy) return;
-  closeMenus();
+  closeMenus(true);
   state.exportBusy = true;
   els.exportBtn.disabled = true;
   showToast("Exporting…", 10000);
-  // Yield one paint tick so busy state & toast render before heavy encoding
   await new Promise((r) => window.requestAnimationFrame(() => r()));
   try {
-    const base = state.shotName || "cel-fill";
+    const base = sanitizeFilename(state.shotName);
     const palSnapshot = clonePalette(state.palette);
-    if (kind === "flat-zip") {
-      const bytes = await exportFlatPngSequenceZip(state.cache, state.result, palSnapshot, false);
+    const shadowOpts = getCelShadowOptions();
+    if (kind === "psd") {
+      const bytes = exportLayeredPsd(state.cache, state.result, palSnapshot, state.currentFrame, shadowOpts);
+      triggerDownload(bytes, `${base}_f${state.currentFrame + 1}.psd`, "image/vnd.adobe.photoshop");
+      showToast(`Exported ${base}_f${state.currentFrame + 1}.psd`);
+    } else if (kind === "psd-zip") {
+      const bytes = exportPsdSequenceZip(state.cache, state.result, palSnapshot, shadowOpts);
+      triggerDownload(bytes, `${base}_psd.zip`, "application/zip");
+      showToast(`Exported ${base}_psd.zip`);
+    } else if (kind === "flat-zip") {
+      const bytes = await exportFlatPngSequenceZip(state.cache, state.result, palSnapshot, false, shadowOpts);
       triggerDownload(bytes, `${base}_flats.zip`, "application/zip");
       showToast(`Exported ${base}_flats.zip`);
     } else if (kind === "mattes-zip") {
@@ -1042,11 +1784,17 @@ async function handleExport(kind) {
       triggerDownload(bytes, `${base}_mattes.zip`, "application/zip");
       showToast(`Exported ${base}_mattes.zip`);
     } else if (kind === "ora") {
-      const bytes = await exportLayeredOra(state.cache, state.result, palSnapshot, state.currentFrame);
+      const bytes = await exportLayeredOra(state.cache, state.result, palSnapshot, state.currentFrame, shadowOpts);
       triggerDownload(bytes, `${base}_f${state.currentFrame + 1}.ora`, "image/openraster");
       showToast(`Exported ${base}_f${state.currentFrame + 1}.ora`);
     } else if (kind === "spritesheet-zip") {
-      const { zipBytes } = await exportSpritesheetBundle(state.cache, state.result, palSnapshot, state.fps);
+      const { zipBytes } = await exportSpritesheetBundle(
+        state.cache,
+        state.result,
+        palSnapshot,
+        state.fps,
+        shadowOpts
+      );
       triggerDownload(zipBytes, `${base}_spritesheet.zip`, "application/zip");
       showToast(`Exported ${base}_spritesheet.zip`);
     }
@@ -1062,13 +1810,31 @@ async function handleExport(kind) {
 function bindEvents() {
   els.demoSelect.addEventListener("change", () => {
     const demo = state.demos.find((d) => d.id === els.demoSelect.value);
-    if (demo) void loadDemo(demo);
+    if (demo) {
+      void loadDemo(demo).catch((err) => {
+        console.error(err);
+        showToast(`Load error: ${err?.message || err}`, 3600);
+      });
+    }
   });
 
   els.openBtn.addEventListener("click", () => els.fileInput.click());
+  els.openBtnMobile.addEventListener("click", () => {
+    closeMenus();
+    els.fileInput.click();
+  });
   els.fileInput.addEventListener("change", () => {
     if (els.fileInput.files?.length) void loadUploadedFiles(els.fileInput.files);
     els.fileInput.value = "";
+  });
+
+  els.toolPaintBtn.addEventListener("click", () => setTool("paint"));
+  els.toolBarrierBtn.addEventListener("click", () => setTool("barrier"));
+  els.toolToggleMobile.addEventListener("click", () => setTool(state.tool === "barrier" ? "paint" : "barrier"));
+  els.clearBarriersBtn.addEventListener("click", doClearCurrentBarriers);
+  els.clearBarriersBtnMobile.addEventListener("click", () => {
+    closeMenus();
+    doClearCurrentBarriers();
   });
 
   const onGapInput = (val) => {
@@ -1076,9 +1842,14 @@ function bindEvents() {
     syncGapUI();
   };
   const onGapCommit = () => {
-    // Re-segment with new gap radius and cleanly re-project ALL user spatial anchors!
-    analyzeCurrentSequence();
-    showToast(`Gap ${state.gapPx}px`);
+    void analyzeCurrentSequence()
+      .then((applied) => {
+        if (applied) showToast(`Gap ${state.gapPx}px`);
+      })
+      .catch((err) => {
+        console.error(err);
+        showToast(`Analyze error: ${err?.message || err}`, 3600);
+      });
   };
   els.gapSlider.addEventListener("input", (e) => onGapInput(e.target.value));
   els.gapSlider.addEventListener("change", onGapCommit);
@@ -1090,6 +1861,89 @@ function bindEvents() {
   els.bgBtn.addEventListener("click", toggleChecker);
   els.bgBtnMobile.addEventListener("click", toggleChecker);
   els.confBtn.addEventListener("click", toggleConf);
+
+  // Cel Shadow popover + Light Puck controls
+  els.shadowBtn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    const open = els.shadowMenu.hidden;
+    closeMenus();
+    if (open) {
+      if (!state.celShadow.enabled) toggleCelShadow(true);
+      els.shadowMenu.hidden = false;
+      els.shadowBtn.setAttribute("aria-expanded", "true");
+      drawLightPuck();
+    }
+  });
+  els.shadowMenu.addEventListener("click", (e) => e.stopPropagation());
+  els.shadowEnabledBtn.addEventListener("click", () => toggleCelShadow());
+
+  let puckDragging = false;
+  const updatePuckFromEvent = (e) => {
+    const r = els.lightPuck.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return;
+    const dx = e.clientX - (r.left + r.width * 0.5);
+    const dy = e.clientY - (r.top + r.height * 0.5);
+    setLightDirectionFromVector(dx, dy);
+  };
+  els.lightPuck.addEventListener("pointerdown", (e) => {
+    puckDragging = true;
+    try {
+      els.lightPuck.setPointerCapture(e.pointerId);
+    } catch (_) {
+      // ignore synthetic events
+    }
+    updatePuckFromEvent(e);
+  });
+  els.lightPuck.addEventListener("pointermove", (e) => {
+    if (puckDragging) updatePuckFromEvent(e);
+  });
+  els.lightPuck.addEventListener("pointerup", () => {
+    puckDragging = false;
+  });
+  els.lightPuck.addEventListener("pointercancel", () => {
+    puckDragging = false;
+  });
+  els.lightPuck.addEventListener("keydown", (e) => {
+    if (e.key === "Home") {
+      e.preventDefault();
+      setLightDirectionFromVector(-Math.SQRT1_2, -Math.SQRT1_2);
+      return;
+    }
+    if (e.key === "End") {
+      e.preventDefault();
+      setLightDirectionFromVector(Math.SQRT1_2, Math.SQRT1_2);
+      return;
+    }
+    let step = 0;
+    if (e.key === "ArrowRight" || e.key === "ArrowUp") step = 15;
+    else if (e.key === "ArrowLeft" || e.key === "ArrowDown") step = -15;
+    if (step !== 0) {
+      e.preventDefault();
+      const ang = Math.atan2(state.celShadow.lightY, state.celShadow.lightX) + (step * Math.PI) / 180;
+      setLightDirectionFromVector(Math.cos(ang), Math.sin(ang));
+    }
+  });
+
+  els.shadowWidthSlider.addEventListener("input", (e) => {
+    state.celShadow.widthPx = Number(e.target.value);
+    if (!state.celShadow.enabled) state.celShadow.enabled = true;
+    syncShadowUI();
+    scheduleShadowRender();
+  });
+  els.shadowOpacitySlider.addEventListener("input", (e) => {
+    state.celShadow.opacity = Number(e.target.value) / 100;
+    if (!state.celShadow.enabled) state.celShadow.enabled = true;
+    syncShadowUI();
+    scheduleShadowRender();
+  });
+  for (const btn of els.shadowMenu.querySelectorAll("[data-shadow-tint]")) {
+    btn.addEventListener("click", () => {
+      state.celShadow.tintHex = btn.dataset.shadowTint;
+      if (!state.celShadow.enabled) state.celShadow.enabled = true;
+      syncShadowUI();
+      scheduleShadowRender();
+    });
+  }
 
   els.jumpConfBtn.addEventListener("click", () => {
     stopPlayback();
@@ -1108,20 +1962,19 @@ function bindEvents() {
   els.undoBtn.addEventListener("click", doUndo);
   els.undoBtnMobile.addEventListener("click", () => {
     doUndo();
-    closeMenus();
+    closeMenus(true);
   });
   els.redoBtn.addEventListener("click", doRedo);
   els.redoBtnMobile.addEventListener("click", () => {
     doRedo();
-    closeMenus();
+    closeMenus(true);
   });
   els.resetBtn.addEventListener("click", doResetEdits);
   els.resetBtnMobile.addEventListener("click", () => {
+    closeMenus(true);
     doResetEdits();
-    closeMenus();
   });
 
-  // Live Linked Style Palette recoloring (<5 ms across all frames!)
   els.styleColorInput.addEventListener("input", (e) => {
     if (state.activeSwatchId > 0) applyLinkedPaletteColor(state.activeSwatchId, e.target.value, false);
   });
@@ -1143,10 +1996,25 @@ function bindEvents() {
     closeMenus();
     els.exportMenu.hidden = !open;
     els.exportBtn.setAttribute("aria-expanded", String(open));
+    if (open) {
+      const firstItem = els.exportMenu.querySelector('[role="menuitem"]');
+      if (firstItem instanceof HTMLElement) firstItem.focus();
+    }
   });
   els.exportMenu.addEventListener("click", (e) => {
     const btn = e.target.closest("[data-export]");
     if (btn) void handleExport(btn.dataset.export);
+  });
+  els.exportMenu.addEventListener("keydown", (e) => {
+    const items = Array.from(els.exportMenu.querySelectorAll('[role="menuitem"]'));
+    const cur = items.indexOf(document.activeElement);
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      items[(cur + 1) % items.length]?.focus();
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      items[(cur - 1 + items.length) % items.length]?.focus();
+    }
   });
 
   els.moreBtn.addEventListener("click", (e) => {
@@ -1155,11 +2023,20 @@ function bindEvents() {
     closeMenus();
     els.moreMenu.hidden = !open;
     els.moreBtn.setAttribute("aria-expanded", String(open));
+    if (open) {
+      const firstItem = els.moreMenu.querySelector("button:not([hidden])");
+      if (firstItem instanceof HTMLElement) firstItem.focus();
+    }
   });
 
   document.addEventListener("click", (e) => {
     if (!e.target.closest(".menu-wrap")) closeMenus();
   });
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) stopPlayback();
+  });
+  window.addEventListener("pagehide", stopPlayback);
 
   els.prevBtn.addEventListener("click", () => {
     stopPlayback();
@@ -1173,25 +2050,57 @@ function bindEvents() {
   els.fpsBtn.addEventListener("click", () => {
     state.fps = state.fps === 12 ? 24 : 12;
     els.fpsBtn.textContent = `${state.fps}fps`;
-    if (state.playing) {
-      stopPlayback();
-      togglePlayback();
-    }
+    state.playAccumMs = 0;
+    updateStatsGlobal();
   });
 
-  // Pointer pan (when zoomed > 1x and dragged > 6px) + click/tap paint
+  // Pointer handling: single-pointer Barrier Pen drawing OR Paint bucket + zoom pan
   let dragStart = null;
   let didDrag = false;
+
   els.canvas.addEventListener("pointerdown", (e) => {
     if (e.button === 2 || e.altKey) {
       paintAtCanvasPoint(e.clientX, e.clientY, true);
       return;
     }
+    if (state.tool === "barrier" && e.button !== 1) {
+      if (state.barrierPointerId !== null) return;
+      const pt = clientToCanvasXY(e.clientX, e.clientY, true);
+      if (!pt) return;
+      stopPlayback();
+      state.barrierPointerId = e.pointerId;
+      state.activeBarrierStroke = [pt];
+      try {
+        els.canvas.setPointerCapture(e.pointerId);
+      } catch (_) {
+        // ignore synthetic events
+      }
+      renderCanvas();
+      return;
+    }
     dragStart = { x: e.clientX, y: e.clientY, px: state.panX, py: state.panY };
     didDrag = false;
-    if (state.zoom > 1) els.canvas.setPointerCapture(e.pointerId);
+    if (state.zoom > 1) {
+      try {
+        els.canvas.setPointerCapture(e.pointerId);
+      } catch (_) {
+        // ignore
+      }
+    }
   });
+
   els.canvas.addEventListener("pointermove", (e) => {
+    if (state.barrierPointerId !== null) {
+      if (e.pointerId !== state.barrierPointerId || !state.activeBarrierStroke) return;
+      const pt = clientToCanvasXY(e.clientX, e.clientY, true);
+      if (!pt) return;
+      const last = state.activeBarrierStroke[state.activeBarrierStroke.length - 1];
+      if (Math.hypot(pt[0] - last[0], pt[1] - last[1]) >= 2.0) {
+        state.activeBarrierStroke.push(pt);
+        renderCanvas();
+      }
+      return;
+    }
     if (dragStart && state.zoom > 1 && (e.buttons === 1 || e.pointerType === "touch")) {
       const dx = e.clientX - dragStart.x;
       const dy = e.clientY - dragStart.y;
@@ -1203,27 +2112,55 @@ function bindEvents() {
         return;
       }
     }
-    if (e.pointerType !== "mouse" || !state.cache) return;
-    const rect = els.canvas.getBoundingClientRect();
-    const x = Math.floor(((e.clientX - rect.left) / rect.width) * state.width);
-    const y = Math.floor(((e.clientY - rect.top) / rect.height) * state.height);
-    const nextRid =
-      x >= 0 && x < state.width && y >= 0 && y < state.height
-        ? state.cache.frames[state.currentFrame].regionMap[y * state.width + x]
-        : -1;
+    if (state.tool !== "paint" || e.pointerType !== "mouse" || !state.cache) return;
+    const pt = clientToCanvasXY(e.clientX, e.clientY, false);
+    const nextRid = pt ? state.cache.frames[state.currentFrame].regionMap[pt[1] * state.width + pt[0]] : -1;
     if (nextRid !== state.hoverRid) {
       state.hoverRid = nextRid;
       renderCanvas();
     }
   });
+
   els.canvas.addEventListener("pointerup", (e) => {
+    if (state.barrierPointerId !== null) {
+      if (e.pointerId !== state.barrierPointerId) return;
+      const pts = state.activeBarrierStroke;
+      cancelActiveBarrier();
+      if (pts && pts.length >= 1) {
+        const endPt = clientToCanvasXY(e.clientX, e.clientY, true);
+        if (endPt) {
+          const last = pts[pts.length - 1];
+          if (endPt[0] !== last[0] || endPt[1] !== last[1]) pts.push(endPt);
+        }
+        const totalSpan = pts.length >= 2 ? Math.hypot(pts[pts.length - 1][0] - pts[0][0], pts[pts.length - 1][1] - pts[0][1]) : 0;
+        if (pts.length >= 2 && (totalSpan >= 2.0 || pts.length > 2)) {
+          pushUndoSnapshot();
+          const t = state.currentFrame;
+          const arr = state.barriers.get(t) ? state.barriers.get(t).slice() : [];
+          arr.push({ points: pts });
+          state.barriers.set(t, arr);
+          syncToolUI();
+          void enqueueBarrierFramesUpdate([t], "Barrier sealed");
+        } else {
+          renderCanvas();
+        }
+      } else {
+        renderCanvas();
+      }
+      return;
+    }
     if (dragStart && !didDrag && e.button !== 2 && !e.altKey) {
       paintAtCanvasPoint(e.clientX, e.clientY, false);
     }
     dragStart = null;
     didDrag = false;
   });
-  els.canvas.addEventListener("pointercancel", () => {
+
+  els.canvas.addEventListener("pointercancel", (e) => {
+    if (state.barrierPointerId === e.pointerId) {
+      cancelActiveBarrier();
+      renderCanvas();
+    }
     dragStart = null;
     didDrag = false;
   });
@@ -1284,12 +2221,20 @@ function bindEvents() {
       e.preventDefault();
       togglePlayback();
     } else if (e.key === "ArrowLeft" || e.key === ",") {
+      if (e.target === els.lightPuck) return;
       stopPlayback();
       setFrame(state.currentFrame - 1);
     } else if (e.key === "ArrowRight" || e.key === ".") {
+      if (e.target === els.lightPuck) return;
       stopPlayback();
       setFrame(state.currentFrame + 1);
-    } else if (e.key.toLowerCase() === "c") {
+    } else if (e.key.toLowerCase() === "b") {
+      setTool("barrier");
+    } else if (e.key.toLowerCase() === "p") {
+      setTool("paint");
+    } else if (e.key.toLowerCase() === "s" && !e.metaKey && !e.ctrlKey) {
+      toggleCelShadow();
+    } else if (e.key.toLowerCase() === "c" && !e.metaKey && !e.ctrlKey) {
       toggleConf();
     } else if (e.key.toLowerCase() === "o") {
       toggleOnion();
@@ -1317,7 +2262,6 @@ function bindEvents() {
   });
 }
 
-// Expose deterministic browser benchmark hook for Playwright 1080p WASM verification
 window.__celFillBench1080p = (nFrames = 6) => {
   const W = 1920;
   const H = 1080;
@@ -1356,13 +2300,25 @@ window.__celFillBench1080p = (nFrames = 6) => {
   };
 };
 
+window.__celFillBench1080pWorker = async (nFrames = 6) => {
+  if (!state.workerActive || !workerInst) {
+    return { ...window.__celFillBench1080p(nFrames), worker: false };
+  }
+  const res = await workerCall({ type: "bench1080p", nFrames });
+  return res.result;
+};
+
 async function boot() {
   bindEvents();
-  try {
-    await initWasm("./vendor/cel-fill-core/cel_fill_accel.wasm");
-  } catch (err) {
-    console.warn("WASM init failed; falling back to pure-TS pixel core:", err);
-  }
+  syncShadowUI();
+  syncToolUI();
+
+  await Promise.all([
+    initWasm("./vendor/cel-fill-core/cel_fill_accel.wasm").catch((err) => {
+      console.warn("WASM init failed; falling back to pure-TS pixel core:", err);
+    }),
+    initWorkerBridge(),
+  ]);
   window.__celFillBackend = getActiveBackend().name;
 
   const resp = await fetch("./demos/demos.json");

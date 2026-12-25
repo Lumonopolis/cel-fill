@@ -559,17 +559,21 @@ function bridgeGapsInternal(isInk, W, H, maxGapPx) {
     }
     return barrier;
 }
-export function segmentFrame(isInk, inkAlpha, W, H, maxGapPx = 8, sliverMaxArea = 24) {
+export function segmentFrame(isInk, inkAlpha, W, H, maxGapPx = 8, sliverMaxArea = 24, userBarrier) {
     if (W <= 0 || H <= 0) {
         return { regionMap: new Int32Array(0), edtSqOut: new Int32Array(0), nRegions: 1 };
     }
     maxGapPx = Math.max(0, Math.min(64, maxGapPx | 0));
     const N = W * H;
+    if (userBarrier != null && userBarrier.length !== N) {
+        throw new RangeError(`userBarrier length (${userBarrier.length}) does not match frame (${N})`);
+    }
     const barrier = bridgeGapsInternal(isInk, W, H, maxGapPx);
     const wall = new Uint8Array(N);
     const regionMap = new Int32Array(N);
+    const hasUb = userBarrier != null;
     for (let i = 0; i < N; i++) {
-        wall[i] = isInk[i] || barrier[i] ? 1 : 0;
+        wall[i] = isInk[i] || barrier[i] || (hasUb && userBarrier[i]) ? 1 : 0;
         regionMap[i] = -1;
     }
     const edtSqOut = edtSq(wall, W, H);
@@ -1148,4 +1152,329 @@ export function warpedOverlap(rmA, rmB, flowX, flowY, W, H, nA, nB) {
         }
     }
     return overlap;
+}
+/** Deterministic 4-connected integer Bresenham barrier rasterizer (0-diff Python <-> TS). */
+export function rasterizeBarrierStrokes(strokes, W, H) {
+    const mask = new Uint8Array(W > 0 && H > 0 ? W * H : 0);
+    if (W <= 0 || H <= 0 || !strokes || strokes.length === 0)
+        return mask;
+    for (const st of strokes) {
+        const pts = st.points;
+        if (!pts || pts.length === 0)
+            continue;
+        const valid = [];
+        for (let i = 0; i < pts.length; i++) {
+            const px = pts[i][0];
+            const py = pts[i][1];
+            if (!Number.isFinite(px) || !Number.isFinite(py))
+                continue;
+            valid.push([Math.floor(px + 0.5), Math.floor(py + 0.5)]);
+        }
+        if (valid.length === 0)
+            continue;
+        if (valid.length === 1) {
+            const [x0, y0] = valid[0];
+            if (x0 >= 0 && x0 < W && y0 >= 0 && y0 < H)
+                mask[y0 * W + x0] = 1;
+            continue;
+        }
+        for (let i = 0; i < valid.length - 1; i++) {
+            const [x0, y0] = valid[i];
+            const [x1, y1] = valid[i + 1];
+            drawBarrierLine(mask, W, H, x0, y0, x1, y1);
+        }
+    }
+    return mask;
+}
+function cleanf(x, def, lo, hi) {
+    const f = Math.fround(x);
+    if (!Number.isFinite(f))
+        return Math.fround(def);
+    return f < lo ? Math.fround(lo) : f > hi ? Math.fround(hi) : f;
+}
+function clampf(x, lo, hi) {
+    const f = Math.fround(x);
+    return f < lo ? Math.fround(lo) : f > hi ? Math.fround(hi) : f;
+}
+function boxBlurI32PassTs(src, tmp, dst, W, H, rad) {
+    if (rad < 1) {
+        dst.set(src);
+        return;
+    }
+    for (let y = 0; y < H; y++) {
+        const row = y * W;
+        let acc = 0;
+        let cnt = 0;
+        const xInit = rad < W ? rad : W - 1;
+        for (let xx = 0; xx <= xInit; xx++) {
+            acc += src[row + xx];
+            cnt++;
+        }
+        for (let x = 0; x < W; x++) {
+            tmp[row + x] = Math.trunc((acc + (cnt >> 1)) / cnt);
+            const rem = x - rad;
+            const add = x + rad + 1;
+            if (rem >= 0) {
+                acc -= src[row + rem];
+                cnt--;
+            }
+            if (add < W) {
+                acc += src[row + add];
+                cnt++;
+            }
+        }
+    }
+    for (let x = 0; x < W; x++) {
+        let acc = 0;
+        let cnt = 0;
+        const yInit = rad < H ? rad : H - 1;
+        for (let yy = 0; yy <= yInit; yy++) {
+            acc += tmp[yy * W + x];
+            cnt++;
+        }
+        for (let y = 0; y < H; y++) {
+            dst[y * W + x] = Math.trunc((acc + (cnt >> 1)) / cnt);
+            const rem = y - rad;
+            const add = y + rad + 1;
+            if (rem >= 0) {
+                acc -= tmp[rem * W + x];
+                cnt--;
+            }
+            if (add < H) {
+                acc += tmp[add * W + x];
+                cnt++;
+            }
+        }
+    }
+}
+export function computeCelShadowTs(labels, W, H, lightX = -0.70710678, lightY = -0.70710678, widthPxIn = 12.0, softnessIn = 0.15) {
+    const N = W > 0 && H > 0 ? W * H : 0;
+    const shadowOut = new Uint8Array(N);
+    if (N === 0 || labels.length < N)
+        return shadowOut;
+    const f32 = Math.fround;
+    const widthPx = cleanf(widthPxIn, 12.0, 2.0, 48.0);
+    const softness = cleanf(softnessIn, 0.15, 0.0, 1.0);
+    let lx = cleanf(lightX, -0.70710678, -10.0, 10.0);
+    let ly = cleanf(lightY, -0.70710678, -10.0, 10.0);
+    const ln = f32(Math.sqrt(f32(f32(lx * lx) + f32(ly * ly))));
+    if (ln < f32(1e-4)) {
+        lx = f32(-0.70710678);
+        ly = f32(-0.70710678);
+    }
+    else {
+        lx = f32(lx / ln);
+        ly = f32(ly / ln);
+    }
+    const bmask = new Uint8Array(N);
+    let anyFg = false;
+    for (let y = 0; y < H; y++) {
+        const row = y * W;
+        for (let x = 0; x < W; x++) {
+            const i = row + x;
+            const lbl = labels[i];
+            if (lbl <= 0) {
+                bmask[i] = 1;
+                continue;
+            }
+            anyFg = true;
+            let isB = 0;
+            if (x === 0 || x === W - 1 || y === 0 || y === H - 1)
+                isB = 1;
+            else if (labels[i - 1] !== lbl ||
+                labels[i + 1] !== lbl ||
+                labels[i - W] !== lbl ||
+                labels[i + W] !== lbl) {
+                isB = 1;
+            }
+            bmask[i] = isB;
+        }
+    }
+    if (!anyFg)
+        return shadowOut;
+    const dSq = edtSq(bmask, W, H);
+    const phiA = new Int32Array(N);
+    const phiB = new Int32Array(N);
+    const tmpI32 = new Int32Array(N);
+    const locMax = new Int32Array(N);
+    const maxD = f32(widthPx * f32(1.6));
+    for (let i = 0; i < N; i++) {
+        if (labels[i] <= 0) {
+            phiA[i] = 0;
+        }
+        else {
+            let d = f32(Math.sqrt(f32(dSq[i])));
+            if (d > maxD)
+                d = maxD;
+            phiA[i] = Math.floor(f32(f32(d * f32(256.0)) + f32(0.5))) | 0;
+        }
+    }
+    let rSm = Math.floor(f32(f32(widthPx * f32(0.4)) + f32(0.5))) | 0;
+    if (rSm < 2)
+        rSm = 2;
+    if (rSm > 10)
+        rSm = 10;
+    boxBlurI32PassTs(phiA, tmpI32, phiB, W, H, rSm);
+    boxBlurI32PassTs(phiB, tmpI32, phiA, W, H, rSm);
+    let rLoc = Math.floor(f32(widthPx + f32(0.5))) | 0;
+    if (rLoc < 4)
+        rLoc = 4;
+    if (rLoc > 18)
+        rLoc = 18;
+    const maxDim = W > H ? W : H;
+    const dqPos = new Int32Array(maxDim);
+    const dqVal = new Int32Array(maxDim);
+    for (let y = 0; y < H; y++) {
+        const row = y * W;
+        let qh = 0;
+        let qt = 0;
+        let prevLbl = 0;
+        for (let x = 0; x < W; x++) {
+            const i = row + x;
+            const lbl = labels[i];
+            if (lbl <= 0) {
+                tmpI32[i] = 0;
+                qh = qt = 0;
+                prevLbl = 0;
+                continue;
+            }
+            if (lbl !== prevLbl) {
+                qh = qt = 0;
+                prevLbl = lbl;
+            }
+            const v = dSq[i];
+            while (qh < qt && x - dqPos[qh] > rLoc)
+                qh++;
+            while (qh < qt && dqVal[qt - 1] <= v)
+                qt--;
+            dqPos[qt] = x;
+            dqVal[qt] = v;
+            qt++;
+            tmpI32[i] = dqVal[qh];
+        }
+        qh = qt = 0;
+        prevLbl = 0;
+        for (let x = W - 1; x >= 0; x--) {
+            const i = row + x;
+            const lbl = labels[i];
+            if (lbl <= 0) {
+                qh = qt = 0;
+                prevLbl = 0;
+                continue;
+            }
+            if (lbl !== prevLbl) {
+                qh = qt = 0;
+                prevLbl = lbl;
+            }
+            const v = dSq[i];
+            while (qh < qt && dqPos[qh] - x > rLoc)
+                qh++;
+            while (qh < qt && dqVal[qt - 1] <= v)
+                qt--;
+            dqPos[qt] = x;
+            dqVal[qt] = v;
+            qt++;
+            if (dqVal[qh] > tmpI32[i])
+                tmpI32[i] = dqVal[qh];
+        }
+    }
+    for (let x = 0; x < W; x++) {
+        let qh = 0;
+        let qt = 0;
+        let prevLbl = 0;
+        for (let y = 0; y < H; y++) {
+            const i = y * W + x;
+            const lbl = labels[i];
+            if (lbl <= 0) {
+                locMax[i] = 0;
+                qh = qt = 0;
+                prevLbl = 0;
+                continue;
+            }
+            if (lbl !== prevLbl) {
+                qh = qt = 0;
+                prevLbl = lbl;
+            }
+            const v = tmpI32[i];
+            while (qh < qt && y - dqPos[qh] > rLoc)
+                qh++;
+            while (qh < qt && dqVal[qt - 1] <= v)
+                qt--;
+            dqPos[qt] = y;
+            dqVal[qt] = v;
+            qt++;
+            locMax[i] = dqVal[qh];
+        }
+        qh = qt = 0;
+        prevLbl = 0;
+        for (let y = H - 1; y >= 0; y--) {
+            const i = y * W + x;
+            const lbl = labels[i];
+            if (lbl <= 0) {
+                qh = qt = 0;
+                prevLbl = 0;
+                continue;
+            }
+            if (lbl !== prevLbl) {
+                qh = qt = 0;
+                prevLbl = lbl;
+            }
+            const v = tmpI32[i];
+            while (qh < qt && dqPos[qh] - y > rLoc)
+                qh++;
+            while (qh < qt && dqVal[qt - 1] <= v)
+                qt--;
+            dqPos[qt] = y;
+            dqVal[qt] = v;
+            qt++;
+            if (dqVal[qh] > locMax[i])
+                locMax[i] = dqVal[qh];
+        }
+    }
+    const l3x = f32(lx * f32(0.8660254));
+    const l3y = f32(ly * f32(0.8660254));
+    const l3z = f32(0.5);
+    const thresh = f32(0.36);
+    const eps = f32(f32(0.015) + f32(f32(0.14) * softness));
+    const inv2Eps = f32(f32(1.0) / f32(f32(2.0) * eps));
+    const wCap = f32(widthPx * f32(1.45));
+    for (let y = 0; y < H; y++) {
+        const row = y * W;
+        const ym = y > 0 ? y - 1 : 0;
+        const yp = y + 1 < H ? y + 1 : H - 1;
+        for (let x = 0; x < W; x++) {
+            const i = row + x;
+            if (labels[i] <= 0) {
+                shadowOut[i] = 0;
+                continue;
+            }
+            const xm = x > 0 ? x - 1 : 0;
+            const xp = x + 1 < W ? x + 1 : W - 1;
+            const gx = f32(phiA[row + xp] - phiA[row + xm]);
+            const gy = f32(phiA[yp * W + x] - phiA[ym * W + x]);
+            const gn = f32(Math.sqrt(f32(f32(gx * gx) + f32(gy * gy))));
+            let nx = f32(0.0);
+            let ny = f32(0.0);
+            if (gn > f32(1e-3)) {
+                nx = f32(-gx / gn);
+                ny = f32(-gy / gn);
+            }
+            const localR = f32(Math.sqrt(f32(locMax[i])));
+            let rEff = f32(localR * f32(0.95));
+            if (rEff < f32(2.5))
+                rEff = f32(2.5);
+            if (rEff > wCap)
+                rEff = wCap;
+            const dIn = f32(Math.sqrt(f32(dSq[i])));
+            const s = clampf(f32(f32(1.0) - f32(dIn / rEff)), 0.0, 1.0);
+            const nzSq = f32(f32(1.0) - f32(s * s));
+            const nz = nzSq > f32(0.0) ? f32(Math.sqrt(nzSq)) : f32(0.0);
+            const ndotl = f32(f32(f32(f32(nx * s) * l3x) + f32(f32(ny * s) * l3y)) + f32(nz * l3z));
+            const u = clampf(f32(f32(f32(thresh - ndotl) + eps) * inv2Eps), 0.0, 1.0);
+            const sm = f32(f32(u * u) * f32(f32(3.0) - f32(f32(2.0) * u)));
+            const a = Math.floor(f32(f32(sm * f32(255.0)) + f32(0.5))) | 0;
+            shadowOut[i] = a < 0 ? 0 : a > 255 ? 255 : a;
+        }
+    }
+    return shadowOut;
 }

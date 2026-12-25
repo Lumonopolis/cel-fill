@@ -1,4 +1,4 @@
-export { computeCoarseFlow, edtSq, extractInk, regionStatsAndRag, segmentFrame, warpedOverlap, } from "./pixel.js";
+export { computeCelShadowTs, computeCoarseFlow, edtSq, extractInk, rasterizeBarrierStrokes, regionStatsAndRag, segmentFrame, warpedOverlap, } from "./pixel.js";
 export { getActiveBackend, getWasmBackend, initWasm, pureTsBackend, } from "./wasm.js";
-export { analyzeFrame, analyzeShot, propagateLabels, } from "./graph.js";
-export { buildZip, encodePngRgba, exportColorMattesZip, exportFlatPngSequenceZip, exportLayeredOra, exportSpritesheetBundle, hexToRgb, rasterizeCompositedRgba, rasterizeFlatRgba, } from "./export.js";
+export { analyzeFrame, analyzeShot, computeCelShadow, propagateLabels, updateFrameInShot, } from "./graph.js";
+export { buildZip, encodePngRgba, exportColorMattesZip, exportFlatPngSequenceZip, exportLayeredOra, exportLayeredPsd, exportPsdSequenceZip, exportSpritesheetBundle, hexToRgb, rasterizeCompositedRgba, rasterizeFlatRgba, rasterizeShadowLayerRgba, } from "./export.js";

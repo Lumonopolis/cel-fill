@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import math
 import re
 import sys
 from pathlib import Path
@@ -10,10 +11,13 @@ from PIL import Image
 
 from .core import analyze_shot, propagate_labels
 from .exporters import (
+    CelShadowOptions,
     Swatch,
     export_color_mattes_zip,
     export_flat_png_sequence_zip,
     export_layered_ora,
+    export_layered_psd,
+    export_psd_sequence_zip,
     export_spritesheet_zip,
 )
 
@@ -67,12 +71,37 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="cel-fill", description="Deterministic 2D cel animation flat-color propagator")
     ap.add_argument("frames_dir", type=Path, help="Directory of sorted line-art PNG frames")
     ap.add_argument("--seed", type=Path, required=True, help="Flat-colored reference PNG for Frame 0 (transparent bg)")
-    ap.add_argument("--out", type=Path, required=True, help="Output file path (.zip or .ora)")
-    ap.add_argument("--format", choices=["png-zip", "mattes", "ora", "spritesheet"], default="png-zip")
+    ap.add_argument("--out", type=Path, required=True, help="Output file path (.psd, .zip, or .ora)")
+    ap.add_argument("--format", choices=["png-zip", "mattes", "ora", "psd", "psd-zip", "spritesheet"], default="png-zip")
     ap.add_argument("--gap", type=int, default=8, help="Max gap-closing radius in pixels (default: 8)")
     ap.add_argument("--fps", type=int, default=12, help="Playback FPS for spritesheet manifest (default: 12)")
-    ap.add_argument("--frame", type=int, default=0, help="Frame index for single-frame .ora export (default: 0)")
+    ap.add_argument("--frame", type=int, default=0, help="Frame index for single-frame .psd/.ora export (default: 0)")
+    ap.add_argument("--cel-shadow", action="store_true", help="Include deterministic multi-frame anime cel-shadow layer")
+    ap.add_argument("--light-angle", type=float, default=-135.0, help="2D light angle in degrees (default: -135 top-left)")
+    ap.add_argument("--shadow-width", type=float, default=12.0, help="Cel-shadow band width in px (default: 12)")
+    ap.add_argument("--shadow-opacity", type=float, default=0.42, help="Cel-shadow multiply opacity 0..1 (default: 0.42)")
+    ap.add_argument("--shadow-tint", type=str, default="#584c7a", help="Cel-shadow multiply tint hex (default: #584c7a)")
     args = ap.parse_args(argv)
+
+    if not (0 <= args.gap <= 64):
+        print(f"Invalid --gap {args.gap}: must be in 0..64", file=sys.stderr)
+        return 2
+    if args.fps < 1:
+        print(f"Invalid --fps {args.fps}: must be >= 1", file=sys.stderr)
+        return 2
+    if args.cel_shadow:
+        if not math.isfinite(args.light_angle):
+            print(f"Invalid --light-angle {args.light_angle}: must be finite", file=sys.stderr)
+            return 2
+        if not (math.isfinite(args.shadow_width) and 2.0 <= args.shadow_width <= 48.0):
+            print(f"Invalid --shadow-width {args.shadow_width}: must be in 2..48", file=sys.stderr)
+            return 2
+        if not (math.isfinite(args.shadow_opacity) and 0.0 <= args.shadow_opacity <= 1.0):
+            print(f"Invalid --shadow-opacity {args.shadow_opacity}: must be in 0..1", file=sys.stderr)
+            return 2
+        if not re.fullmatch(r"#?(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})", args.shadow_tint.strip()):
+            print(f"Invalid --shadow-tint {args.shadow_tint!r}: expected #RGB or #RRGGBB", file=sys.stderr)
+            return 2
 
     frame_paths = sorted(
         (p for p in args.frames_dir.iterdir() if p.suffix.lower() == ".png"),
@@ -80,6 +109,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     if not frame_paths:
         print(f"No PNG frames found in {args.frames_dir}", file=sys.stderr)
+        return 2
+    if not (0 <= args.frame < len(frame_paths)):
+        print(f"Invalid --frame {args.frame}: must be in 0..{len(frame_paths) - 1}", file=sys.stderr)
         return 2
 
     grays = [load_line_frame_gray(p) for p in frame_paths]
@@ -108,14 +140,30 @@ def main(argv: list[str] | None = None) -> int:
     seeds0 = extract_seeds_from_flat_rgba(cache.frames[0].region_map, cache.frames[0].n_regions, seed_rgba, palette_map, swatches)
     result = propagate_labels(cache, {0: seeds0})
 
+    cel_shadow = None
+    if args.cel_shadow:
+        rad = math.radians(args.light_angle)
+        cel_shadow = CelShadowOptions(
+            enabled=True,
+            light_x=math.cos(rad),
+            light_y=math.sin(rad),
+            width_px=args.shadow_width,
+            opacity=args.shadow_opacity,
+            tint_hex=args.shadow_tint,
+        )
+
     if args.format == "png-zip":
-        data = export_flat_png_sequence_zip(cache, result, swatches)
+        data = export_flat_png_sequence_zip(cache, result, swatches, cel_shadow=cel_shadow)
     elif args.format == "mattes":
         data = export_color_mattes_zip(cache, result, swatches)
     elif args.format == "ora":
-        data = export_layered_ora(cache, result, swatches, frame_idx=args.frame)
+        data = export_layered_ora(cache, result, swatches, frame_idx=args.frame, cel_shadow=cel_shadow)
+    elif args.format == "psd":
+        data = export_layered_psd(cache, result, swatches, frame_idx=args.frame, cel_shadow=cel_shadow)
+    elif args.format == "psd-zip":
+        data = export_psd_sequence_zip(cache, result, swatches, cel_shadow=cel_shadow)
     else:
-        data = export_spritesheet_zip(cache, result, swatches, fps=args.fps)
+        data = export_spritesheet_zip(cache, result, swatches, fps=args.fps, cel_shadow=cel_shadow)
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_bytes(data)

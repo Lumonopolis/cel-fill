@@ -65,12 +65,12 @@ def _load_accel() -> ctypes.CDLL:
     arch = platform.machine().lower() or "unknown"
     cc_tag = Path(compiler).name
     cache_dir = _accel_cache_dir()
-    so = cache_dir / f"_accel_{src_hash}_{sys.platform}_{arch}_{cc_tag}{ext}"
+    so = cache_dir / f"_accel_{src_hash}_fp0_{sys.platform}_{arch}_{cc_tag}{ext}"
     if not so.exists():
         tmp_so = cache_dir / f"._accel_{src_hash}_{os.getpid()}{ext}"
-        cmd = [compiler, "-O3", "-shared", "-std=c99", str(src), "-o", str(tmp_so)]
+        cmd = [compiler, "-O3", "-ffp-contract=off", "-shared", "-std=c99", str(src), "-o", str(tmp_so)]
         if os.name != "nt":
-            cmd.insert(3, "-fPIC")
+            cmd.insert(4, "-fPIC")
             cmd.append("-lm")
         try:
             subprocess.check_call(cmd)
@@ -91,9 +91,16 @@ def _load_accel() -> ctypes.CDLL:
     lib.cf_extract_ink.argtypes = [u8p, u8p, u8p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
     lib.cf_segment_frame.argtypes = [u8p, u8p, i32p, i32p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
     lib.cf_segment_frame.restype = ctypes.c_int
+    lib.cf_segment_frame_barrier.argtypes = [u8p, u8p, u8p, i32p, i32p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+    lib.cf_segment_frame_barrier.restype = ctypes.c_int
     lib.cf_compute_coarse_flow.argtypes = [i32p, i32p, f32p, f32p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
     lib.cf_region_stats_and_rag.argtypes = [i32p, ctypes.c_int, ctypes.c_int, ctypes.c_int, i32p, f64p, f64p, i32p, i32p, i32p]
     lib.cf_warped_overlap.argtypes = [i32p, i32p, f32p, f32p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, i32p]
+    lib.cf_compute_cel_shadow.argtypes = [
+        i32p, ctypes.c_int, ctypes.c_int,
+        ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float,
+        u8p,
+    ]
     _LIB = lib
     return lib
 
@@ -235,6 +242,9 @@ class ShotGraphCache:
     # [t] -> list of (obj_t_idx, obj0_idx, {rid_t: rid_0}, qual, obj_cost)
     obj_relock_geom: list[list[tuple[int, int, dict[int, int], float, float]]]
     max_gap_px: int
+    ink_threshold: int = 96
+    denoise_mode: int = 1
+    sliver_max_area: int = 24
 
 
 @dataclass
@@ -323,6 +333,90 @@ def _fg_connected_objects(n_regions: int, adj_lists: list[list[int]]) -> tuple[l
     return comp, cid
 
 
+def _draw_barrier_line(mask: np.ndarray, W: int, H: int, x0: int, y0: int, x1: int, y1: int) -> None:
+    dx = abs(x1 - x0)
+    sx = 1 if x0 < x1 else -1
+    dy = -abs(y1 - y0)
+    sy = 1 if y0 < y1 else -1
+    err = dx + dy
+    while True:
+        if 0 <= x0 < W and 0 <= y0 < H:
+            mask[y0, x0] = 1
+        if x0 == x1 and y0 == y1:
+            break
+        e2 = 2 * err
+        prev_x = x0
+        if e2 >= dy:
+            err += dy
+            x0 += sx
+        if e2 <= dx:
+            err += dx
+            y0 += sy
+        if e2 >= dy and e2 <= dx:
+            if 0 <= prev_x < W and 0 <= y0 < H:
+                mask[y0, prev_x] = 1
+
+
+def rasterize_barrier_strokes(
+    strokes: list[list[tuple[float, float]]],
+    width: int,
+    height: int,
+) -> np.ndarray:
+    """Deterministic 4-connected integer Bresenham barrier rasterizer (0-diff Python <-> TS)."""
+    mask = np.zeros((max(0, height), max(0, width)), dtype=np.uint8)
+    if width <= 0 or height <= 0 or not strokes:
+        return mask
+    for pts in strokes:
+        if not pts:
+            continue
+        valid: list[tuple[int, int]] = []
+        for px, py in pts:
+            if not (math.isfinite(px) and math.isfinite(py)):
+                continue
+            valid.append((int(math.floor(px + 0.5)), int(math.floor(py + 0.5))))
+        if not valid:
+            continue
+        if len(valid) == 1:
+            x0, y0 = valid[0]
+            if 0 <= x0 < width and 0 <= y0 < height:
+                mask[y0, x0] = 1
+            continue
+        for i in range(len(valid) - 1):
+            x0, y0 = valid[i]
+            x1, y1 = valid[i + 1]
+            _draw_barrier_line(mask, width, height, x0, y0, x1, y1)
+    return mask
+
+
+def compute_cel_shadow(
+    labels: np.ndarray,
+    *,
+    light_x: float = -0.70710678,
+    light_y: float = -0.70710678,
+    width_px: float = 12.0,
+    softness: float = 0.15,
+) -> np.ndarray:
+    """Deterministic 2.5D inflated-SDF anime cel-shadow alpha matte (0..255), clipped to painted regions."""
+    lib = _load_accel()
+    lbl = np.ascontiguousarray(labels, dtype=np.int32)
+    if lbl.ndim != 2:
+        raise ValueError(f"compute_cel_shadow expects 2D (H, W) labels array, got shape {lbl.shape}")
+    H, W = lbl.shape
+    out = np.zeros((H, W), dtype=np.uint8)
+    if H <= 0 or W <= 0:
+        return out
+    lib.cf_compute_cel_shadow(
+        lbl.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+        W, H,
+        ctypes.c_float(float(light_x)),
+        ctypes.c_float(float(light_y)),
+        ctypes.c_float(float(width_px)),
+        ctypes.c_float(float(softness)),
+        out.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+    )
+    return out
+
+
 def analyze_frame(
     line_gray: np.ndarray,
     *,
@@ -330,9 +424,12 @@ def analyze_frame(
     ink_threshold: int = 96,
     denoise_mode: int = 1,
     sliver_max_area: int = 24,
+    barrier_mask: np.ndarray | None = None,
 ) -> FrameAnalysis:
     lib = _load_accel()
     gray = np.ascontiguousarray(line_gray, dtype=np.uint8)
+    if gray.ndim != 2 or gray.shape[0] <= 0 or gray.shape[1] <= 0:
+        raise ValueError(f"analyze_frame expects non-empty 2D (H, W) array, got shape {gray.shape}")
     H, W = gray.shape
     ink_alpha = np.empty((H, W), dtype=np.uint8)
     is_ink = np.empty((H, W), dtype=np.uint8)
@@ -345,10 +442,19 @@ def analyze_frame(
         is_ink.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
         W, H, int(ink_threshold), int(denoise_mode),
     )
+    if barrier_mask is not None:
+        bar_arr = np.ascontiguousarray(barrier_mask, dtype=np.uint8)
+        if bar_arr.shape != (H, W):
+            raise ValueError(f"barrier_mask shape {bar_arr.shape} does not match frame {(H, W)}")
+        bar_ptr = bar_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
+    else:
+        bar_ptr = ctypes.POINTER(ctypes.c_uint8)()
+
     n_regions = int(
-        lib.cf_segment_frame(
+        lib.cf_segment_frame_barrier(
             is_ink.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
             ink_alpha.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            bar_ptr,
             region_map.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
             edt_sq.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
             W, H, int(max_gap_px), int(sliver_max_area),
@@ -711,6 +817,82 @@ def _precompute_object_relock_geom(
     return out
 
 
+def _compute_pair_graph(
+    fa: FrameAnalysis,
+    fb: FrameAnalysis,
+    W: int,
+    H: int,
+) -> tuple[
+    list[list[TransitionEdge]],
+    list[list[TransitionEdge]],
+    list[list[tuple[int, float, float]]],
+    list[list[tuple[int, float, float]]],
+]:
+    lib = _load_accel()
+    W4, H4 = (W + 3) >> 2, (H + 3) >> 2
+    flow_x = np.empty((H4, W4), dtype=np.float32)
+    flow_y = np.empty((H4, W4), dtype=np.float32)
+    if fa.n_fg_objects == 1 and fb.n_fg_objects == 1:
+        cax = 0.5 * (fa.fg_bbox[0] + fa.fg_bbox[2])
+        cay = 0.5 * (fa.fg_bbox[1] + fa.fg_bbox[3])
+        cbx = 0.5 * (fb.fg_bbox[0] + fb.fg_bbox[2])
+        cby = 0.5 * (fb.fg_bbox[1] + fb.fg_bbox[3])
+        init_dx4 = int(math.floor((cbx - cax) * 0.25 + 0.5))
+        init_dy4 = int(math.floor((cby - cay) * 0.25 + 0.5))
+    else:
+        init_dx4, init_dy4 = 0, 0
+
+    lib.cf_compute_coarse_flow(
+        fa.edt_sq.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+        fb.edt_sq.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+        flow_x.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+        flow_y.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+        W, H, init_dx4, init_dy4,
+    )
+    fe = _build_pair_transitions(fa, fb, flow_x, flow_y)
+
+    lib.cf_compute_coarse_flow(
+        fb.edt_sq.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+        fa.edt_sq.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+        flow_x.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+        flow_y.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+        W, H, -init_dx4, -init_dy4,
+    )
+    be = _build_pair_transitions(fb, fa, flow_x, flow_y)
+
+    fwd_in_b: list[list[tuple[int, float, float]]] = [[] for _ in range(fb.n_regions)]
+    bwd_in_a: list[list[tuple[int, float, float]]] = [[] for _ in range(fa.n_regions)]
+    fwd_w: dict[tuple[int, int], float] = {}
+    bwd_w: dict[tuple[int, int], float] = {}
+    fwd_iou: dict[tuple[int, int], float] = {}
+    bwd_iou: dict[tuple[int, int], float] = {}
+    for r, elist in enumerate(fe):
+        for e in elist:
+            k = (r, e.dst)
+            cov_s = min(1.0, max(e.iou, e.recall_dst) / 0.15)
+            fwd_w[k] = fwd_w.get(k, 0.0) + 0.55 * e.score * cov_s
+            bwd_w[k] = bwd_w.get(k, 0.0) + 0.55 * e.score
+            cur_iou = max(e.iou, 0.0 if e.is_disocclusion else 0.65 * e.recall_dst)
+            fwd_iou[k] = max(fwd_iou.get(k, 0.0), cur_iou * cov_s)
+            bwd_iou[k] = max(bwd_iou.get(k, 0.0), cur_iou)
+    for s, elist in enumerate(be):
+        for e in elist:
+            k = (e.dst, s)
+            cov_r = min(1.0, max(e.iou, e.recall_dst) / 0.15)
+            fwd_w[k] = fwd_w.get(k, 0.0) + 0.55 * e.score
+            bwd_w[k] = bwd_w.get(k, 0.0) + 0.55 * e.score * cov_r
+            cur_iou = max(e.iou, 0.0 if e.is_disocclusion else 0.65 * e.recall_dst)
+            fwd_iou[k] = max(fwd_iou.get(k, 0.0), cur_iou)
+            bwd_iou[k] = max(bwd_iou.get(k, 0.0), cur_iou * cov_r)
+    for (r, s), w in fwd_w.items():
+        if w >= 0.02:
+            fwd_in_b[s].append((r, w, fwd_iou[(r, s)]))
+    for (r, s), w in bwd_w.items():
+        if w >= 0.02:
+            bwd_in_a[r].append((s, w, bwd_iou[(r, s)]))
+    return fe, be, fwd_in_b, bwd_in_a
+
+
 def analyze_shot(
     line_grays: list[np.ndarray],
     *,
@@ -718,85 +900,37 @@ def analyze_shot(
     ink_threshold: int = 96,
     denoise_mode: int = 1,
     sliver_max_area: int = 24,
+    barrier_masks: dict[int, np.ndarray] | list[np.ndarray | None] | None = None,
 ) -> ShotGraphCache:
-    lib = _load_accel()
-    frames = [
-        analyze_frame(
-            g, max_gap_px=max_gap_px, ink_threshold=ink_threshold,
-            denoise_mode=denoise_mode, sliver_max_area=sliver_max_area,
+    if not line_grays:
+        raise ValueError("analyze_shot requires at least one frame")
+    frames: list[FrameAnalysis] = []
+    for idx, g in enumerate(line_grays):
+        bm: np.ndarray | None = None
+        if isinstance(barrier_masks, dict):
+            bm = barrier_masks.get(idx)
+        elif isinstance(barrier_masks, list) and idx < len(barrier_masks):
+            bm = barrier_masks[idx]
+        frames.append(
+            analyze_frame(
+                g, max_gap_px=max_gap_px, ink_threshold=ink_threshold,
+                denoise_mode=denoise_mode, sliver_max_area=sliver_max_area,
+                barrier_mask=bm,
+            )
         )
-        for g in line_grays
-    ]
     T = len(frames)
     W, H = frames[0].width, frames[0].height
-    W4, H4 = (W + 3) >> 2, (H + 3) >> 2
-    flow_x = np.empty((H4, W4), dtype=np.float32)
-    flow_y = np.empty((H4, W4), dtype=np.float32)
-
     fwd_edges: list[list[list[TransitionEdge]]] = [[] for _ in range(T)]
     bwd_edges: list[list[list[TransitionEdge]]] = [[] for _ in range(T)]
-
-    for t in range(T - 1):
-        fa, fb = frames[t], frames[t + 1]
-        if fa.n_fg_objects == 1 and fb.n_fg_objects == 1:
-            cax = 0.5 * (fa.fg_bbox[0] + fa.fg_bbox[2])
-            cay = 0.5 * (fa.fg_bbox[1] + fa.fg_bbox[3])
-            cbx = 0.5 * (fb.fg_bbox[0] + fb.fg_bbox[2])
-            cby = 0.5 * (fb.fg_bbox[1] + fb.fg_bbox[3])
-            init_dx4 = int(math.floor((cbx - cax) * 0.25 + 0.5))
-            init_dy4 = int(math.floor((cby - cay) * 0.25 + 0.5))
-        else:
-            init_dx4, init_dy4 = 0, 0
-
-        lib.cf_compute_coarse_flow(
-            fa.edt_sq.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-            fb.edt_sq.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-            flow_x.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-            flow_y.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-            W, H, init_dx4, init_dy4,
-        )
-        fwd_edges[t] = _build_pair_transitions(fa, fb, flow_x, flow_y)
-
-        lib.cf_compute_coarse_flow(
-            fb.edt_sq.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-            fa.edt_sq.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-            flow_x.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-            flow_y.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-            W, H, -init_dx4, -init_dy4,
-        )
-        bwd_edges[t + 1] = _build_pair_transitions(fb, fa, flow_x, flow_y)
-
     fwd_in: list[list[list[tuple[int, float, float]]]] = [[[] for _ in range(f.n_regions)] for f in frames]
     bwd_in: list[list[list[tuple[int, float, float]]]] = [[[] for _ in range(f.n_regions)] for f in frames]
+
     for t in range(T - 1):
-        fwd_w: dict[tuple[int, int], float] = {}
-        bwd_w: dict[tuple[int, int], float] = {}
-        fwd_iou: dict[tuple[int, int], float] = {}
-        bwd_iou: dict[tuple[int, int], float] = {}
-        for r, elist in enumerate(fwd_edges[t]):
-            for e in elist:
-                k = (r, e.dst)
-                cov_s = min(1.0, max(e.iou, e.recall_dst) / 0.15)
-                fwd_w[k] = fwd_w.get(k, 0.0) + 0.55 * e.score * cov_s
-                bwd_w[k] = bwd_w.get(k, 0.0) + 0.55 * e.score
-                cur_iou = max(e.iou, 0.0 if e.is_disocclusion else 0.65 * e.recall_dst)
-                fwd_iou[k] = max(fwd_iou.get(k, 0.0), cur_iou * cov_s)
-                bwd_iou[k] = max(bwd_iou.get(k, 0.0), cur_iou)
-        for s, elist in enumerate(bwd_edges[t + 1]):
-            for e in elist:
-                k = (e.dst, s)
-                cov_r = min(1.0, max(e.iou, e.recall_dst) / 0.15)
-                fwd_w[k] = fwd_w.get(k, 0.0) + 0.55 * e.score
-                bwd_w[k] = bwd_w.get(k, 0.0) + 0.55 * e.score * cov_r
-                cur_iou = max(e.iou, 0.0 if e.is_disocclusion else 0.65 * e.recall_dst)
-                fwd_iou[k] = max(fwd_iou.get(k, 0.0), cur_iou)
-                bwd_iou[k] = max(bwd_iou.get(k, 0.0), cur_iou * cov_r)
-        for (r, s), w in fwd_w.items():
-            if w >= 0.02:
-                fwd_in[t + 1][s].append((r, w, fwd_iou[(r, s)]))
-        for (r, s), w in bwd_w.items():
-            if w >= 0.02:
-                bwd_in[t][r].append((s, w, bwd_iou[(r, s)]))
+        fe, be, fi_b, bi_a = _compute_pair_graph(frames[t], frames[t + 1], W, H)
+        fwd_edges[t] = fe
+        bwd_edges[t + 1] = be
+        fwd_in[t + 1] = fi_b
+        bwd_in[t] = bi_a
 
     obj_relock_geom = _precompute_object_relock_geom(frames, W, H)
 
@@ -806,6 +940,76 @@ def analyze_shot(
         fwd_in=fwd_in, bwd_in=bwd_in,
         obj_relock_geom=obj_relock_geom,
         max_gap_px=max_gap_px,
+        ink_threshold=ink_threshold,
+        denoise_mode=denoise_mode,
+        sliver_max_area=sliver_max_area,
+    )
+
+
+def update_frame_in_shot(
+    cache: ShotGraphCache,
+    frame_idx: int,
+    line_gray: np.ndarray,
+    *,
+    barrier_mask: np.ndarray | None = None,
+    max_gap_px: int | None = None,
+    ink_threshold: int | None = None,
+    denoise_mode: int | None = None,
+    sliver_max_area: int | None = None,
+) -> ShotGraphCache:
+    """Fast single-frame re-segmentation + local 2-neighbor edge update for Barrier Pen edits."""
+    T = len(cache.frames)
+    if frame_idx < 0 or frame_idx >= T:
+        raise IndexError(f"frame_idx {frame_idx} out of bounds for {T} frames")
+    gap = cache.max_gap_px if max_gap_px is None else max_gap_px
+    thr = cache.ink_threshold if ink_threshold is None else ink_threshold
+    den = cache.denoise_mode if denoise_mode is None else denoise_mode
+    slv = cache.sliver_max_area if sliver_max_area is None else sliver_max_area
+
+    new_f = analyze_frame(
+        line_gray,
+        max_gap_px=gap,
+        ink_threshold=thr,
+        denoise_mode=den,
+        sliver_max_area=slv,
+        barrier_mask=barrier_mask,
+    )
+    W, H = cache.width, cache.height
+    if new_f.width != W or new_f.height != H:
+        raise ValueError(f"Frame size {(new_f.width, new_f.height)} does not match shot {(W, H)}")
+
+    frames = list(cache.frames)
+    frames[frame_idx] = new_f
+    fwd_edges = list(cache.fwd_edges)
+    bwd_edges = list(cache.bwd_edges)
+    fwd_in = list(cache.fwd_in)
+    bwd_in = list(cache.bwd_in)
+    fwd_in[frame_idx] = [[] for _ in range(new_f.n_regions)]
+    bwd_in[frame_idx] = [[] for _ in range(new_f.n_regions)]
+
+    if frame_idx > 0:
+        fe, be, fi_b, bi_a = _compute_pair_graph(frames[frame_idx - 1], frames[frame_idx], W, H)
+        fwd_edges[frame_idx - 1] = fe
+        bwd_edges[frame_idx] = be
+        fwd_in[frame_idx] = fi_b
+        bwd_in[frame_idx - 1] = bi_a
+    if frame_idx < T - 1:
+        fe, be, fi_b, bi_a = _compute_pair_graph(frames[frame_idx], frames[frame_idx + 1], W, H)
+        fwd_edges[frame_idx] = fe
+        bwd_edges[frame_idx + 1] = be
+        fwd_in[frame_idx + 1] = fi_b
+        bwd_in[frame_idx] = bi_a
+
+    obj_relock_geom = _precompute_object_relock_geom(frames, W, H)
+    return ShotGraphCache(
+        width=W, height=H, frames=frames,
+        fwd_edges=fwd_edges, bwd_edges=bwd_edges,
+        fwd_in=fwd_in, bwd_in=bwd_in,
+        obj_relock_geom=obj_relock_geom,
+        max_gap_px=gap if T == 1 else cache.max_gap_px,
+        ink_threshold=thr if T == 1 else cache.ink_threshold,
+        denoise_mode=den if T == 1 else cache.denoise_mode,
+        sliver_max_area=slv if T == 1 else cache.sliver_max_area,
     )
 
 

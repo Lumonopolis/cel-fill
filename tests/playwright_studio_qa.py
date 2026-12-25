@@ -11,12 +11,13 @@ import http.server
 import io
 import json
 import socketserver
+import struct
 import threading
 import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
 
-from PIL import Image
+from PIL import Image, ImageDraw
 from playwright.sync_api import sync_playwright
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -50,16 +51,79 @@ def _verify_png(data: bytes) -> tuple[int, int]:
     return im2.size
 
 
-def _validate_download(kind: str, path: Path) -> dict:
+def _verify_psd(raw: bytes, expect_shadow: bool = False) -> dict:
+    assert raw[:4] == b"8BPS", f"Invalid PSD magic: {raw[:4]!r}"
+    ver, _res, ch, H, W, depth, mode = struct.unpack_from(">H6sHIIHH", raw, 4)
+    assert ver == 1 and ch == 4 and depth == 8 and mode == 3
+    im = Image.open(io.BytesIO(raw))
+    assert im.format == "PSD" and im.size == (W, H) and im.mode == "RGBA"
+    im.load()
+    # Quick Layer & Mask parse to verify layer names & Cel Shadows blend mode
+    pos = 26
+    (cm_len,) = struct.unpack_from(">I", raw, pos)
+    pos += 4 + cm_len
+    (res_len,) = struct.unpack_from(">I", raw, pos)
+    pos += 4 + res_len
+    (lm_len,) = struct.unpack_from(">I", raw, pos)
+    pos += 4
+    assert lm_len > 0
+    (li_len,) = struct.unpack_from(">I", raw, pos)
+    pos += 4
+    assert li_len % 2 == 0
+    (cnt_s,) = struct.unpack_from(">h", raw, pos)
+    pos += 2
+    assert cnt_s < 0
+    n_layers = -cnt_s
+    names = []
+    blends = []
+    for _ in range(n_layers):
+        _t, _l, _b, _r, nch = struct.unpack_from(">iiiiH", raw, pos)
+        pos += 18 + nch * 6
+        bkey = raw[pos + 4 : pos + 8].decode("ascii")
+        flags = raw[pos + 10]
+        assert flags == 0, f"Layer flags must be 0 (visible), got {flags}"
+        blends.append(bkey)
+        pos += 12
+        (ex_len,) = struct.unpack_from(">I", raw, pos)
+        pos += 4
+        ex_end = pos + ex_len
+        (ml,) = struct.unpack_from(">I", raw, pos)
+        pos += 4 + ml
+        (rl,) = struct.unpack_from(">I", raw, pos)
+        pos += 4 + rl
+        plen = raw[pos]
+        nm = raw[pos + 1 : pos + 1 + plen].decode("ascii")
+        names.append(nm)
+        pos = ex_end
+    assert names[-1] == "Line Art", f"Top PSD layer must be Line Art, got {names}"
+    if expect_shadow:
+        assert "Cel Shadows" in names and blends[names.index("Cel Shadows")] == "mul ", (
+            f"Expected multiply Cel Shadows layer in PSD, got {list(zip(names, blends))}"
+        )
+    return {"bytes": len(raw), "size": [W, H], "layers": names}
+
+
+def _validate_download(kind: str, path: Path, expect_shadow: bool = False) -> dict:
     raw = path.read_bytes()
     assert len(raw) > 256, f"{kind} download too small ({len(raw)} bytes)"
+    if kind == "psd":
+        return _verify_psd(raw, expect_shadow=expect_shadow)
     with zipfile.ZipFile(io.BytesIO(raw), "r") as zf:
         names = zf.namelist()
+        if kind == "psd-zip":
+            assert "palette.json" in names
+            psds = [n for n in names if n.endswith(".psd")]
+            assert len(psds) >= 9
+            info0 = _verify_psd(zf.read(psds[0]), expect_shadow=expect_shadow)
+            return {"bytes": len(raw), "entries": len(names), "samplePsd": info0}
         if kind == "flat-zip":
             assert "palette.json" in names
-            pngs = [n for n in names if n.endswith(".png")]
+            pngs = [n for n in names if n.startswith("flat_") and n.endswith(".png")]
             assert len(pngs) >= 9
             sz = _verify_png(zf.read(pngs[0]))
+            if expect_shadow:
+                shs = [n for n in names if n.startswith("shadows/shadow_") and n.endswith(".png")]
+                assert len(shs) == len(pngs), f"Expected shadow PNGs alongside flats, got {len(shs)}"
             return {"bytes": len(raw), "entries": len(names), "sampleSize": list(sz)}
         if kind == "mattes-zip":
             assert "mattes/palette.json" in names
@@ -75,6 +139,9 @@ def _validate_download(kind: str, path: Path) -> dict:
             root = ET.fromstring(zf.read("stack.xml"))
             layers = root.findall(".//layer")
             assert len(layers) >= 3
+            if expect_shadow:
+                sh_l = [el for el in layers if el.attrib.get("name") == "Cel Shadows"]
+                assert len(sh_l) == 1 and sh_l[0].attrib.get("composite-op") == "svg:multiply"
             sz = _verify_png(zf.read("mergedimage.png"))
             tsz = _verify_png(zf.read("Thumbnails/thumbnail.png"))
             assert max(tsz) <= 256
@@ -117,8 +184,10 @@ def run_qa() -> dict:
             page.wait_for_function("() => window.__celFillStats && window.__celFillStats.frames > 0", timeout=15000)
 
             backend = page.evaluate("() => window.__celFillBackend")
+            worker_active = page.evaluate("() => Boolean(window.__celFillWorkerActive)")
             stats_ochy = page.evaluate("() => window.__celFillStats")
             assert backend == "wasm", f"Expected WASM backend in Chromium, got {backend}"
+            assert worker_active is True, "Expected Web Worker off-main-thread WASM to be active"
             assert page.locator("#artCredit").is_visible(), "CC-BY 4.0 art attribution pill must be visible on built-in demos"
             assert "CC-BY 4.0" in (page.locator("#artCredit").text_content() or "")
 
@@ -174,6 +243,7 @@ def run_qa() -> dict:
                 "() => { const s = document.getElementById('gapSlider'); s.value = '10'; "
                 "s.dispatchEvent(new Event('input')); s.dispatchEvent(new Event('change')); }"
             )
+            page.wait_for_timeout(200)
             rgb_after_gap = sample_canvas_rgb(352.0 / 768.0, 353.0 / 480.0)
             assert rgb_after_gap[0] > 165 and rgb_after_gap[1] < 100, f"Gap slider wiped user edit! {rgb_after_gap}"
 
@@ -190,6 +260,7 @@ def run_qa() -> dict:
                 "() => { const s = document.getElementById('gapSlider'); s.value = '12'; "
                 "s.dispatchEvent(new Event('input')); s.dispatchEvent(new Event('change')); }"
             )
+            page.wait_for_timeout(200)
 
             # Live Linked Style Palette Recoloring: edit Tunic swatch (id=4, #b0aecc -> emerald #16a34a)
             # and verify instant <5ms recoloring across Frame 0 & Frame 5 + exported .zip/.ora pixels!
@@ -317,10 +388,66 @@ def run_qa() -> dict:
             page.click("#undoBtn")
             page.click("#undoBtn")
 
-            # Verify live Chromium WASM 1080p benchmark directly in browser!
+            # ------------------------------------------------------------------
+            # NEW v0.2.0: Auto Cel-Shadow + Draggable 2D Light Puck + In-Motion rAF Playback
+            # ------------------------------------------------------------------
+            page.locator("#framesStrip .frame-pill").nth(0).click()
+            canvas_sum_before = page.evaluate(
+                "() => { const c = document.getElementById('celCanvas'); "
+                "const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data; "
+                "let s = 0; for (let i = 0; i < d.length; i += 16) s += d[i] + d[i+1] + d[i+2]; return s; }"
+            )
+            page.click("#shadowBtn")
+            assert page.locator("#shadowMenu").is_visible(), "Clicking #shadowBtn must open Light Puck popover"
+            assert page.get_attribute("#shadowBtn", "aria-pressed") == "true", "Opening Shadow popover must enable Cel Shadows"
+            page.wait_for_timeout(100)
+            canvas_sum_shadow = page.evaluate(
+                "() => { const c = document.getElementById('celCanvas'); "
+                "const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data; "
+                "let s = 0; for (let i = 0; i < d.length; i += 16) s += d[i] + d[i+1] + d[i+2]; return s; }"
+            )
+            assert canvas_sum_shadow < canvas_sum_before - 5000, (
+                f"Cel Shadow did not darken character regions cleanly: {canvas_sum_before} -> {canvas_sum_shadow}"
+            )
+            stats_shadow = page.evaluate("() => window.__celFillStats")
+            assert stats_shadow["celShadowEnabled"] is True
+            p_shadow_puck = OUT_DIR / "studio_desktop_cel_shadow_puck.png"
+            page.screenshot(path=str(p_shadow_puck))
+
+            # Drag 2D Light Puck to bottom-right (+45 deg) and verify light angle updates live!
+            pbox = page.locator("#lightPuck").bounding_box()
+            assert pbox is not None
+            page.mouse.move(pbox["x"] + pbox["width"] * 0.25, pbox["y"] + pbox["height"] * 0.25)
+            page.mouse.down()
+            page.mouse.move(pbox["x"] + pbox["width"] * 0.80, pbox["y"] + pbox["height"] * 0.78, steps=6)
+            page.mouse.up()
+            page.wait_for_timeout(80)
+            angle_after = page.locator("#lightAngleVal").text_content() or ""
+            assert not angle_after.startswith("-135"), f"Dragging Light Puck did not change angle: {angle_after}"
+            # Reset back to classic top-left studio lighting (-135 deg) & close popover while keeping shadows ON
+            page.mouse.click(pbox["x"] + pbox["width"] * 0.2, pbox["y"] + pbox["height"] * 0.2)
+            page.keyboard.press("Escape")
+            assert not page.locator("#shadowMenu").is_visible()
+
+            # Verify In-Motion rAF 12 / 24 fps Playback advances frames smoothly!
+            f_before_play = page.evaluate("() => window.__celFillStats.currentFrame")
+            page.click("#playBtn")
+            page.wait_for_timeout(380)
+            f_during_play = page.evaluate("() => window.__celFillStats.currentFrame")
+            assert f_during_play != f_before_play, f"rAF playback did not advance frame ({f_before_play} -> {f_during_play})"
+            page.click("#fpsBtn")
+            assert page.evaluate("() => window.__celFillStats.fps") == 24
+            page.click("#playBtn")
+            assert page.evaluate("() => window.__celFillStats.playing") is False
+            page.click("#fpsBtn")
+
+            # Verify live Chromium WASM 1080p benchmark BOTH on main thread AND inside Web Worker!
             bench_1080p = page.evaluate("() => window.__celFillBench1080p(6)")
+            bench_1080p_worker = page.evaluate("() => window.__celFillBench1080pWorker(6)")
             assert bench_1080p["backend"] == "wasm"
             assert bench_1080p["rippleMs"] < 50.0
+            assert bench_1080p_worker["backend"] == "wasm" and bench_1080p_worker["worker"] is True
+            assert bench_1080p_worker["rippleMs"] < 50.0
 
             # Switch demo to Ochy-Bala Armor Morph (9f), toggle Confidence Heatmap, jump to uncertain armor frame!
             page.select_option("#demoSelect", "morph")
@@ -366,27 +493,34 @@ def run_qa() -> dict:
             focused_id = page.evaluate("() => document.activeElement?.id")
             assert focused_id == "exportBtn", f"Escape did not restore focus to exportBtn (got {focused_id})"
 
-            # Trigger and validate ALL 4 real browser exports!
+            # Trigger and validate ALL 6 real browser exports WITH Cel Shadows ON (including .psd & .psd.zip)!
             downloads_info: dict[str, dict] = {}
-            for kind in ("flat-zip", "mattes-zip", "ora", "spritesheet-zip"):
+            for kind in ("psd", "psd-zip", "flat-zip", "mattes-zip", "ora", "spritesheet-zip"):
                 page.click("#exportBtn")
-                with page.expect_download(timeout=20000) as dl_info:
+                with page.expect_download(timeout=25000) as dl_info:
                     page.click(f'#exportMenu [data-export="{kind}"]')
                 dl = dl_info.value
                 dl_path = OUT_DIR / dl.suggested_filename
                 dl.save_as(str(dl_path))
-                downloads_info[kind] = _validate_download(kind, dl_path)
+                downloads_info[kind] = _validate_download(kind, dl_path, expect_shadow=True)
                 dl_path.unlink(missing_ok=True)
 
-            # Verify real PNG sequence upload via #fileInput resets palette and paints cleanly!
+            # Turn Cel Shadows off cleanly via keyboard 'S' before Barrier Pen upload test
+            page.keyboard.press("s")
+            assert page.evaluate("() => window.__celFillStats.celShadowEnabled") is False
+
+            # Verify real PNG sequence upload with a WIDE 24px open gap + Interactive Barrier Pen (B)!
             import tempfile
-            from PIL import ImageDraw
             with tempfile.TemporaryDirectory() as td:
                 up_paths = []
                 for idx in range(3):
                     im = Image.new("L", (240, 180), 255)
                     dr = ImageDraw.Draw(im)
-                    dr.rectangle([40 + idx * 14, 35, 130 + idx * 14, 140], outline=10, width=3)
+                    ox = idx * 14
+                    dr.rectangle([40 + ox, 35, 130 + ox, 140], outline=10, width=3)
+                    if idx == 0:
+                        # Wide 24px open top gap exceeding auto-bridge radius!
+                        dr.rectangle([73, 32, 97, 40], fill=255)
                     p_up = Path(td) / f"upload_{idx+1}.png"
                     im.save(p_up)
                     up_paths.append(str(p_up))
@@ -395,18 +529,51 @@ def run_qa() -> dict:
                 assert not page.locator("#artCredit").is_visible(), "artCredit must hide on custom user uploads"
                 first_swatch_name = page.locator("#paletteRow .swatch-name").first.text_content()
                 assert first_swatch_name == "Color 1", f"Upload kept old demo palette name: {first_swatch_name}"
-                # Paint uploaded box and verify 0 uncertain frames hides #jumpConfBtn + Gap slider preserves edit!
+
+                # Before Barrier Pen: clicking inside the 24px-gapped box cannot fill (leaks to bg!)
                 ubox = page.locator("#celCanvas").bounding_box()
                 assert ubox is not None
                 page.click('button.swatch-btn[data-swatch-id="4"]')
                 page.mouse.click(ubox["x"] + ubox["width"] * (85.0 / 240.0), ubox["y"] + ubox["height"] * (85.0 / 180.0))
-                assert not page.locator("#jumpConfBtn").is_visible(), "jumpConfBtn must hide when 0 uncertain frames exist"
+                u_leak = sample_canvas_rgb(85.0 / 240.0, 85.0 / 180.0)
+                assert u_leak[0] > 240 and u_leak[1] > 240 and u_leak[2] > 240, f"Unsealed 24px box unexpectedly filled: {u_leak}"
+
+                # Switch to Invisible Barrier Pen (B) and draw a horizontal stroke sealing the 24px gap!
+                page.click("#toolBarrierBtn")
+                assert page.evaluate("() => window.__celFillStats.tool") == "barrier"
+                bx0 = ubox["x"] + ubox["width"] * (66.0 / 240.0)
+                bx1 = ubox["x"] + ubox["width"] * (104.0 / 240.0)
+                by = ubox["y"] + ubox["height"] * (36.0 / 180.0)
+                page.mouse.move(bx0, by)
+                page.mouse.down()
+                page.mouse.move(bx1, by, steps=8)
+                page.mouse.up()
+                page.wait_for_function("() => window.__celFillStats.barrierCount === 1", timeout=5000)
+                page.wait_for_timeout(150)
+                assert page.locator("#clearBarriersBtn").is_visible(), "Clear barriers button must appear after drawing barrier"
+
+                # Switch back to Paint (P), click inside the sealed box -> fills cleanly across ALL 3 frames!
+                page.click("#toolPaintBtn")
+                page.mouse.click(ubox["x"] + ubox["width"] * (85.0 / 240.0), ubox["y"] + ubox["height"] * (85.0 / 180.0))
+                u_sealed = sample_canvas_rgb(85.0 / 240.0, 85.0 / 180.0)
+                assert u_sealed[0] > 180 and u_sealed[2] < 110, f"Barrier-sealed interior did not fill: {u_sealed}"
+                p_barrier = OUT_DIR / "studio_desktop_barrier_sealed.png"
+                page.screenshot(path=str(p_barrier))
+
+                # Verify Gap slider preserves BOTH barrier AND painted anchor cleanly!
                 page.evaluate(
                     "() => { const s = document.getElementById('gapSlider'); s.value = '6'; "
                     "s.dispatchEvent(new Event('input')); s.dispatchEvent(new Event('change')); }"
                 )
+                page.wait_for_timeout(200)
                 u_rgb = sample_canvas_rgb(85.0 / 240.0, 85.0 / 180.0)
-                assert u_rgb[0] > 180 and u_rgb[2] < 110, f"Upload edit lost on Gap change: {u_rgb}"
+                assert u_rgb[0] > 180 and u_rgb[2] < 110, f"Upload edit or barrier lost on Gap change: {u_rgb}"
+
+                # Verify Clear Barriers unseals cleanly & Undo restores barrier!
+                page.click("#clearBarriersBtn")
+                page.wait_for_function("() => window.__celFillStats.barrierCount === 0", timeout=5000)
+                page.click("#undoBtn")
+                page.wait_for_function("() => window.__celFillStats.barrierCount === 1", timeout=5000)
 
             assert not console_errs, f"Desktop console errors: {console_errs}"
             assert not page_errs, f"Desktop page errors: {page_errs}"
@@ -415,17 +582,23 @@ def run_qa() -> dict:
             report["desktop"] = {
                 "viewport": "1280x900",
                 "backend": backend,
+                "workerActive": worker_active,
                 "ochyStats": stats_ochy,
                 "afterClickStats": stats_after_click,
                 "linkedRecolorStats": stats_recolor,
+                "celShadowStats": stats_shadow,
                 "morphStats": stats_morph,
                 "warriorStats": stats_warrior,
                 "bullStats": stats_bull,
                 "chromium1080pWasm": bench_1080p,
+                "chromium1080pWorker": bench_1080p_worker,
                 "jumpConfVisibleOnMorph": jump_visible,
                 "overflow": overflow_d,
                 "downloads": downloads_info,
-                "screenshots": [str(p_hero), str(p_ripple), str(p_recolor), str(p_morph_conf), str(p_bull)],
+                "screenshots": [
+                    str(p_hero), str(p_shadow_puck), str(p_barrier),
+                    str(p_ripple), str(p_recolor), str(p_morph_conf), str(p_bull),
+                ],
                 "consoleErrors": len(console_errs),
                 "pageErrors": len(page_errs),
             }
@@ -495,6 +668,17 @@ def run_qa() -> dict:
             )
             assert not hud_overlap, "Mobile #artCredit overlaps .zoom-hud!"
 
+            # Mobile Cel Shadow Light Puck popover: opens cleanly inside 390px viewport + shadows ON!
+            mp.tap("#shadowBtn")
+            assert mp.locator("#shadowMenu").is_visible()
+            sh_box = mp.locator("#shadowMenu").bounding_box()
+            assert sh_box is not None and sh_box["x"] >= 0 and sh_box["x"] + sh_box["width"] <= 390.5, (
+                f"Mobile Light Puck popover overflows 390px viewport: {sh_box}"
+            )
+            pm_shadow_puck = OUT_DIR / "studio_mobile_shadow_puck.png"
+            mp.screenshot(path=str(pm_shadow_puck))
+            mp.tap("#shadowBtn")
+
             pm_hero = OUT_DIR / "studio_mobile_ochy.png"
             mp.screenshot(path=str(pm_hero))
 
@@ -515,9 +699,22 @@ def run_qa() -> dict:
             mp.tap("#zoomResetBtn")
             assert mp.locator("#zoomResetBtn").text_content() == "100%"
 
-            # Switch to Armor Morph, tap Conf + Jump to uncertain frame, show Frame 7 (t=6) battle armor triage!
+            # Switch to Armor Morph, verify 0 overflow EVEN WITH #jumpConfBtn visible on 390px phone!
             mp.select_option("#demoSelect", "morph")
             mp.wait_for_function("() => window.__celFillStats && window.__celFillStats.frames === 9", timeout=15000)
+            m_overflow_morph = mp.evaluate(
+                "() => {"
+                "  const vw = window.innerWidth;"
+                "  const bad = [];"
+                "  for (const el of document.querySelectorAll('.topbar, .topbar > *, .topbar .ctrl')) {"
+                "    if (el.offsetParent === null) continue;"
+                "    const r = el.getBoundingClientRect();"
+                "    if (r.right > vw + 1 || r.left < -1) bad.push(`${el.id || el.className}:${Math.round(r.right)}`);"
+                "  }"
+                "  return bad;"
+                "}"
+            )
+            assert not m_overflow_morph, f"Mobile Morph topbar overflows 390px with jumpConfBtn: {m_overflow_morph}"
             mp.tap("#confBtn")
             if mp.locator("#jumpConfBtn").is_visible():
                 mp.tap("#jumpConfBtn")
@@ -528,10 +725,10 @@ def run_qa() -> dict:
 
             mp.tap("#exportBtn")
             with mp.expect_download(timeout=20000) as mdl:
-                mp.tap('#exportMenu [data-export="flat-zip"]')
+                mp.tap('#exportMenu [data-export="psd"]')
             mdl_path = OUT_DIR / f"mobile_{mdl.value.suggested_filename}"
             mdl.value.save_as(str(mdl_path))
-            m_dl_valid = _validate_download("flat-zip", mdl_path)
+            m_dl_valid = _validate_download("psd", mdl_path, expect_shadow=True)
             mdl_path.unlink(missing_ok=True)
 
             assert not m_console, f"Mobile console errors: {m_console}"
@@ -542,8 +739,8 @@ def run_qa() -> dict:
                 "backend": m_backend,
                 "overflow": m_overflow,
                 "minControlHeightPx": min_ctrl_h,
-                "downloadFlatZip": m_dl_valid,
-                "screenshots": [str(pm_hero), str(pm_menu), str(pm_morph)],
+                "downloadPsd": m_dl_valid,
+                "screenshots": [str(pm_hero), str(pm_shadow_puck), str(pm_menu), str(pm_morph)],
                 "consoleErrors": len(m_console),
                 "pageErrors": len(m_page),
             }
