@@ -1,16 +1,29 @@
 # `cel-fill-core`
 
-Zero-dependency TypeScript + freestanding `28 KB` WebAssembly engine for deterministic 2D cel animation flat-color gap closing, cross-frame region propagation, and PNG/ZIP/OpenRaster/Spritesheet export.
+Zero-dependency TypeScript + freestanding `33.4 KiB` WebAssembly kernel for 2D cel animation flat-color gap closing, cross-frame propagation, cel shadows, and layered PSD / PNG / OpenRaster / spritesheet export.
 
-- **Live Browser Studio:** https://lumonopolis.github.io/cel-fill/
-- **Repository:** https://github.com/Lumonopolis/cel-fill
+- **Browser Studio:** https://lumonopolis.github.io/cel-fill/
+- **Repository & Benchmarks:** https://github.com/Lumonopolis/cel-fill
 
-## Usage
+## Install
+
+Download `cel-fill-core-0.3.0.tgz` from [GitHub Releases](https://github.com/Lumonopolis/cel-fill/releases):
+
+```bash
+npm install ./cel-fill-core-0.3.0.tgz
+```
+
+## Quickstart
+
 ```ts
-import { initWasm, analyzeShot, propagateLabels, exportFlatPngSequenceZip } from "cel-fill-core";
+import { initWasm, analyzeShot, propagateLabels, exportLayeredPsd } from "cel-fill-core";
 
-await initWasm(); // optional; falls back to bit-exact pure-TS pixel.ts if skipped
+await initWasm(); // optional 33.4 KiB WASM kernel; falls back to identical pure-TS if skipped
 const cache = analyzeShot(lineGrays, width, height, { maxGapPx: 8 });
 const result = propagateLabels(cache, { 0: { 1: 1, 2: 2 } });
-const zipBytes = await exportFlatPngSequenceZip(cache, result, palette);
+const psdBytes = exportLayeredPsd(cache, result, palette, 0, { enabled: true, widthPx: 12 });
 ```
+
+## License
+
+MIT

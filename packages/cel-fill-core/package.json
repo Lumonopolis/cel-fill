@@ -1,7 +1,7 @@
 {
   "name": "cel-fill-core",
   "version": "0.3.0",
-  "description": "Zero-ML deterministic 2D cel animation flat-color gap-closing and cross-frame region propagation engine",
+  "description": "Flat-color auto-fill, gap closing, cel shadows, and cross-frame propagation engine for 2D animation (33.4 KiB WASM kernel + pure TypeScript).",
   "author": "Lumonopolis",
   "license": "MIT",
   "homepage": "https://lumonopolis.github.io/cel-fill/",

@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "cel-fill"
 version = "0.3.0"
-description = "Zero-ML deterministic 2D cel animation flat-color gap-closing and cross-frame region propagation"
+description = "Flat-color auto-fill, gap closing, cel shadows, and cross-frame propagation for 2D hand-drawn animation"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
