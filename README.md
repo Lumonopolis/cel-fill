@@ -1,6 +1,6 @@
 # cel-fill
 
-Paint the first frame and carry its colors through a hand-drawn 2D shot. Close line gaps, seal open outlines, cast cel shadows, and export layered PSD sequences — in the Browser Studio, Python, TypeScript, or Krita.
+Paint one frame and carry its colors through the shot. Close line gaps, seal open outlines, cast cel shadows, and export layered PSD sequences from the Studio, Python, or TypeScript — or send propagated flats to a layer in Krita.
 
 **Try it:** [Browser Studio](https://lumonopolis.github.io/cel-fill/) · [Watch Film (24.6 s, 1280×720)](https://lumonopolis.github.io/cel-fill/showcase/) · [Benchmarks](BENCHMARKS.md)
 
@@ -39,7 +39,7 @@ Open the [Browser Studio](https://lumonopolis.github.io/cel-fill/) (or serve `we
 
 ## Quickstart
 
-Requires Python `>= 3.10` and a C99 compiler (`cc`, `clang`, or `gcc`) on first native import. Download `cel_fill-0.3.0-py3-none-any.whl` from [GitHub Releases](https://github.com/Lumonopolis/cel-fill/releases) or install from a local checkout:
+Requires Python `>= 3.10` and a C99 compiler (`cc`, `clang`, or `gcc`) on first native use. Download `cel_fill-0.3.0-py3-none-any.whl` from [GitHub Releases](https://github.com/Lumonopolis/cel-fill/releases) or install from a local checkout:
 
 ```bash
 pip install ./cel_fill-0.3.0-py3-none-any.whl   # or from a checkout: pip install -e .
@@ -80,7 +80,7 @@ Full per-shot scores, 3-way pixel parity (`Python/C99 ↔ 33.4 KiB WASM kernel �
 
 ## Limits and license
 
-Automatic gap closing handles `2–12 px` breaks; wider open outlines (such as `20–30 px` rough cuffs) require a quick **Seal (`B`)** stroke. The Python package compiles a bundled single-file C99 accelerator on first import, so `cc`, `clang`, or `gcc` must be available.
+Automatic gap closing handles `2–12 px` breaks; wider open outlines (such as `20–30 px` rough cuffs) require a quick **Seal (`B`)** stroke. The Python package compiles a bundled single-file C99 accelerator on first native use, so `cc`, `clang`, or `gcc` must be available.
 
 - **Code:** [MIT](LICENSE).
 - **Sample line art:** Built-in Studio demos (`web/demos/*_sheet.png`) and showcase media (`docs/assets/`) adapt hand-drawn animation frames from **Ochy-Bala — Episode 1** by **Anastasia Maizhegisheva / Morevna Project**, licensed under [CC-BY 4.0](https://creativecommons.org/licenses/by/4.0/) (`https://gitlab.com/OpenSourceAnimation/ochy-bala-ep01`); a `26 px` tunic break was added for the seal demo. See [`web/demos/ATTRIBUTION.md`](web/demos/ATTRIBUTION.md).
