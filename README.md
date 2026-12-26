@@ -2,9 +2,9 @@
 
 **Paint the first frame and carry its colors through a hand-drawn shot.** Check the moving flats, seal open outlines and export a layered PSD sequence. Your drawings stay in the browser.
 
-[Open Studio](https://lumonopolis.github.io/cel-fill/) · [Watch the silent 24.6 s walkthrough](docs/assets/cel-fill-showcase.mp4)
+[Open Studio](https://lumonopolis.github.io/cel-fill/) · [Watch full-res 24.6 s walkthrough (1280×720)](https://lumonopolis.github.io/cel-fill/showcase/)
 
-[![Ochy-Bala on the cel-fill registration board with the paint pots, 12 frame cels, shadow controls and export sheet](docs/assets/studio-hero-ochy.png)](docs/assets/cel-fill-showcase.mp4)
+[![Ochy-Bala on the cel-fill registration board: 49 fills, light sweep, 26 px tunic seal and PSD export](docs/assets/cel-fill-showcase.webp)](https://lumonopolis.github.io/cel-fill/showcase/)
 
 The film shows 49 fills on frame one, a light sweep and a tunic repair. The rough sequence is adapted from Ochy-Bala (Morevna Project, CC-BY 4.0); 26 px break added for the demo. [Animation by Anastasia Maizhegisheva](web/demos/ATTRIBUTION.md).
 

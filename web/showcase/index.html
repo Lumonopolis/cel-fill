@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>cel-fill — 24.6 s Walkthrough</title>
+  <meta name="description" content="Watch cel-fill paint 49 fills on frame one, sweep cel shadows, seal a 26 px tunic break, and export a layered PSD sequence.">
+  <style>
+    @font-face {
+      font-family: "Jost";
+      src: url("../fonts/jost.woff2") format("woff2");
+      font-weight: 400 700;
+      font-display: swap;
+    }
+    *, *::before, *::after { box-sizing: border-box; }
+    html, body { margin: 0; min-height: 100%; }
+    body {
+      font-family: "Jost", system-ui, -apple-system, sans-serif;
+      background: #b8cbbd;
+      color: #181c19;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      padding: 20px 16px 28px;
+      gap: 14px;
+    }
+    .bar {
+      width: min(100%, 1120px);
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .brand {
+      display: flex;
+      align-items: baseline;
+      gap: 10px;
+    }
+    .brand h1 {
+      margin: 0;
+      font-size: 1.25rem;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+    }
+    .brand span {
+      font-size: 0.9rem;
+      color: #354239;
+    }
+    .actions {
+      display: flex;
+      gap: 8px;
+    }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-height: 40px;
+      padding: 0 14px;
+      border-radius: 6px;
+      font-size: 0.85rem;
+      font-weight: 600;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      text-decoration: none;
+      background: #181c19;
+      color: #f4f7f5;
+      border: 1.5px solid #181c19;
+    }
+    .btn.primary {
+      background: #b92c27;
+      border-color: #b92c27;
+    }
+    .stage {
+      width: min(100%, 1120px);
+      background: #ffffff;
+      border: 1px solid rgba(24, 28, 25, 0.16);
+      border-radius: 10px;
+      padding: 10px;
+      box-shadow: 0 10px 28px rgba(20, 30, 22, 0.14);
+    }
+    video {
+      display: block;
+      width: 100%;
+      height: auto;
+      aspect-ratio: 16 / 9;
+      border-radius: 6px;
+      background: #121513;
+    }
+    .credit {
+      width: min(100%, 1120px);
+      margin: 0;
+      font-size: 0.82rem;
+      color: #354239;
+    }
+    .credit a { color: inherit; }
+  </style>
+</head>
+<body>
+  <header class="bar">
+    <div class="brand">
+      <h1>cel·fill</h1>
+      <span>Silent 24.6 s walkthrough · 1280×720</span>
+    </div>
+    <nav class="actions" aria-label="Links">
+      <a class="btn primary" href="../">Open Studio</a>
+      <a class="btn" href="https://github.com/Lumonopolis/cel-fill">GitHub</a>
+    </nav>
+  </header>
+  <main class="stage">
+    <video id="showcase-video" controls playsinline muted preload="metadata" poster="poster.png">
+      <source src="cel-fill-showcase.mp4" type="video/mp4">
+    </video>
+  </main>
+  <p class="credit">
+    Adapted from <em>Ochy-Bala — Episode 1</em> by Anastasia Maizhegisheva / Morevna Project (<a href="https://creativecommons.org/licenses/by/4.0/">CC-BY 4.0</a>); 26 px tunic break added for the seal demonstration.
+  </p>
+</body>
+</html>
