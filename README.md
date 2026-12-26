@@ -1,11 +1,12 @@
 # cel-fill
 
-**Paint Keyframe 1 once. Flat, cel-shade, seal rough gaps, and export layered `.psd` files across your whole 2D cel animation shot — directly in the browser, with zero generative AI and zero uploads.**
+**Paint the first frame and carry its colors through a hand-drawn shot.** Check the moving flats, seal open outlines and export a layered PSD sequence. Your drawings stay in the browser.
 
-[**Open Live Studio -> https://lumonopolis.github.io/cel-fill/**](https://lumonopolis.github.io/cel-fill/)
+[Open Studio](https://lumonopolis.github.io/cel-fill/) · [Watch the silent 24.6 s walkthrough](docs/assets/cel-fill-showcase.mp4)
 
-![cel-fill v0.2 hero showcase: 12-frame Ochy-Bala flats and auto cel-shadows, Steppe Bull horn bands, Invisible Gap-Barrier Pen sealing a 26px break, and exploded layered PSD stack](docs/assets/cel-fill-v02-hero-showcase.png)
-*Real hand-drawn production cleanup animation from Ochy-Bala — Episode 1 (Anastasia Maizhegisheva / Morevna Project, CC-BY 4.0) flatted, cel-shaded, gap-sealed, and exported to multi-layer `.psd` via a 33 KB local WebAssembly engine.*
+[![Ochy-Bala on the cel-fill registration board with the paint pots, 12 frame cels, shadow controls and export sheet](docs/assets/studio-hero-ochy.png)](docs/assets/cel-fill-showcase.mp4)
+
+The film shows 49 fills on frame one, a light sweep and a tunic repair. The rough sequence is adapted from Ochy-Bala (Morevna Project, CC-BY 4.0); 26 px break added for the demo. [Animation by Anastasia Maizhegisheva](web/demos/ATTRIBUTION.md).
 
 ---
 
@@ -16,14 +17,13 @@ Frame-by-frame flatting and shading burns hours per shot: paint-bucket tools lea
 `cel-fill` solves 2D cel ink-and-paint finishing with pure deterministic geometry, region-graph matching, and zero-dependency binary exporters:
 
 - **Closes hand-drawn gaps without pinching fine geometry:** ridge-gated hysteresis ink continuity + active skeleton endpoint/border bridging + trapped-ball exterior guarding closes `2–12 px` stroke gaps while keeping 5-finger hands, thin bangs, and 18-band bull horns sharp, with Voronoi under-stroke overfill eliminating white AA halos.
-- **Invisible Gap-Barrier Pen (`B`):** when rough animation leaves a wide `18–30 px` open jacket or missing edge beyond auto-bridging, draw a quick invisible barrier stroke directly on the frame to seal the leak in `<15 ms` with zero uncolored slit — completely invisible during playback and in every export, with full Undo/Redo.
-- **Deterministic Multi-Frame Auto Cel-Shadowing (`S` + Light Puck):** drag the 2D Light Puck to synthesize crisp, temporally coherent 1-tone anime cel shadows from interior distance-field normals, clipped strictly inside each painted region, with Width, Multiply Depth, and Cool/Warm/Slate studio tint presets — exported as a dedicated `Cel Shadows` (`Multiply`) layer in `.psd`, `.ora`, and PNG zips.
+- **Seal (`B`)** Draw across a break that the automatic gap closure misses. The seal guides stay hidden during playback and in every export. Undo and redo work on individual strokes.
+- **Cel shadows (`S`)** Drag the sun around the light ball to cast a single shade inside each painted region. Set the width, depth and tint. PSD and ORA exports keep the shadows on a separate Multiply layer. Flat PNG bundles include shadow mattes.
 - **Zero-Dep Layered `.psd` Export (Single Frame & Sequence `.zip`):** PackBits-RLE multi-layer Adobe Photoshop `.psd` files with separate per-swatch flat layers, `Cel Shadows` (`Multiply`), and `Line Art` — opens natively in **Clip Studio Paint, Adobe Photoshop, Procreate, After Effects, and Krita**.
-- **In-Motion Animator Review & Live Linked Style Palette:** check flats in motion with drift-free `12 / 24 fps` playback (`Space`), dual onion skin (`O`: `t-1` blue / `t+1` green), Confidence Heatmap triage (`C` / `?` jump), `<5 ms` Live Linked Style Palette recoloring across all frames, and off-main-thread Web Worker WASM analysis so 1080p uploads stay responsive.
+- **In-Motion Animator Review & Live Linked Style Palette:** check flats in motion with drift-free `12 / 24 fps` playback (`Space`), dual onion skin (`O`: `t-1` blue / `t+1` green), uncertainty review (`C` / **To check**), `<5 ms` Live Linked Style Palette recoloring across all frames, and off-main-thread Web Worker WASM analysis so 1080p uploads stay responsive.
 - **Zero-ML, zero-upload, bit-exact parity:** identical `0`-pixel-diff output across Python/C99, the freestanding `33 KB` WebAssembly core, and the zero-dependency pure-TypeScript fallback — and byte-for-byte identical `.psd` output between Python and TypeScript.
 
-![cel-fill Studio with Auto Cel-Shadows and interactive 2D Light Puck on Ochy-Bala](docs/assets/studio-hero-ochy.png)
-*Browser Studio with Auto Cel-Shadows, interactive 2D Light Puck, Barrier Pen (`B`), Linked Style Palette, and instant cross-frame ripple running 100% locally.*
+![Ochy-Bala flats and shadows, a Steppe Bull detail, a sealed break and the exported PSD layers](docs/assets/cel-fill-v02-hero-showcase.png)
 
 ## Exports & Integrations
 
@@ -43,7 +43,11 @@ Open [**https://lumonopolis.github.io/cel-fill/**](https://lumonopolis.github.io
 ```bash
 python3 -m http.server -d web 8080
 ```
-Drop a PNG/WebP/JPEG line-art sequence onto the stage (or pick any built-in sample), paint Keyframe 1, seal any wide `20+ px` rough breaks with **Barrier (`B`)**, drag the **Shadow (`S`)** Light Puck if desired, check motion at `12/24 fps` (`Space`), and export `.psd` or `.zip`.
+1. Choose a scene or use **Load frames** with PNG, WebP or JPEG drawings. You can also drop files on the board.
+2. Pick a pot and tap a region on frame one. Tap the hex value to change that paint across the shot. Use **Velvet** to spot unpainted holes.
+3. If a region opens to the outside, red hatching shows the leak. Use **Seal** (`B`) to draw across the break, then **Paint** (`P`) to fill again. The hatching and seal guides stay out of exports.
+4. Press `Space` to play at 12 or 24 fps. Tap **To check** to inspect uncertain frames. Turn on **Shadow** (`S`) and drag the sun to move the light.
+5. Choose a format under **Ship**. **Shipped** records the last download.
 
 ### 2. Python Library & CLI
 Requires Python `>=3.10` and a standard C99 compiler (`cc`, `clang`, or `gcc`) to compile the bundled single-file `_accel.c` accelerator on first import.
@@ -104,10 +108,17 @@ See [`plugins/krita-cel-fill/README.md`](plugins/krita-cel-fill/README.md) for 3
 
 # Run 3-way Python/C99 <-> WASM <-> Pure-TS 0-diff parity + PSD + exporter + Krita tests
 pytest -s tests/test_cel_fill.py tests/test_exporters_and_krita.py
+
+# Exercise the Studio and render the film with FFmpeg on PATH
+python -m pip install numpy pillow playwright
+python -m playwright install chromium
+python tests/playwright_studio_qa.py
+python scripts/render_showcase_video.py --review-dir bench/results/film
 ```
 
 Full single-frame (`1920×1080`), 13-shot articulated multi-frame, 283.2M-pixel 3-way parity, PSD/Cel-Shadow/Barrier verification, and real-art production benchmark tables live in [`BENCHMARKS.md`](BENCHMARKS.md).
 
 ## Demo Art Attribution & License
 - **Code:** All `cel-fill` source code (`python/`, `packages/`, `web/*.{html,css,js}`, `plugins/`, `bench/`, `tests/`) is licensed under the **MIT License** ([`LICENSE`](LICENSE)).
-- **Sample Line Art:** Built-in Studio demos (`web/demos/*_sheet.png`) and README showcase images (`docs/assets/*.png`) feature hand-drawn animation frames from **Ochy-Bala — Episode 1** by **Anastasia Maizhegisheva / Morevna Project**, licensed under [CC-BY 4.0](https://creativecommons.org/licenses/by/4.0/) (`https://gitlab.com/OpenSourceAnimation/ochy-bala-ep01`). See [`web/demos/ATTRIBUTION.md`](web/demos/ATTRIBUTION.md) for exact scene paths and modifications.
+- **Sample Line Art:** Built-in Studio demos (`web/demos/*_sheet.png`) and showcase images and video (`docs/assets/`) feature hand-drawn animation frames from **Ochy-Bala — Episode 1** by **Anastasia Maizhegisheva / Morevna Project**, licensed under [CC-BY 4.0](https://creativecommons.org/licenses/by/4.0/) (`https://gitlab.com/OpenSourceAnimation/ochy-bala-ep01`). See [`web/demos/ATTRIBUTION.md`](web/demos/ATTRIBUTION.md) for exact scene paths and modifications.
+- **Studio fonts** [Jost](web/fonts/jost-OFL.txt) under the SIL Open Font License and [Permanent Marker](web/fonts/permanent-marker-Apache-2.0.txt) under Apache 2.0.

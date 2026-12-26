@@ -1,3 +1,4 @@
+import { mountPots, mountGauge, mountBall } from "./paint.js";
 import {
   analyzeShot,
   computeCelShadow,
@@ -30,71 +31,11 @@ const DEFAULT_UPLOAD_PALETTE = [
   { id: 8, name: "Color 8", hex: "#6d598a" },
 ];
 
-const els = {
-  demoSelect: document.getElementById("demoSelect"),
-  openBtn: document.getElementById("openBtn"),
-  openBtnMobile: document.getElementById("openBtnMobile"),
-  fileInput: document.getElementById("fileInput"),
-  toolPaintBtn: document.getElementById("toolPaintBtn"),
-  toolBarrierBtn: document.getElementById("toolBarrierBtn"),
-  toolToggleMobile: document.getElementById("toolToggleMobile"),
-  clearBarriersBtn: document.getElementById("clearBarriersBtn"),
-  clearBarriersBtnMobile: document.getElementById("clearBarriersBtnMobile"),
-  gapSlider: document.getElementById("gapSlider"),
-  gapVal: document.getElementById("gapVal"),
-  gapSliderMobile: document.getElementById("gapSliderMobile"),
-  gapValMobile: document.getElementById("gapValMobile"),
-  onionBtn: document.getElementById("onionBtn"),
-  onionBtnMobile: document.getElementById("onionBtnMobile"),
-  bgBtn: document.getElementById("bgBtn"),
-  bgBtnMobile: document.getElementById("bgBtnMobile"),
-  shadowBtn: document.getElementById("shadowBtn"),
-  shadowMenu: document.getElementById("shadowMenu"),
-  shadowEnabledBtn: document.getElementById("shadowEnabledBtn"),
-  lightPuck: document.getElementById("lightPuck"),
-  lightAngleVal: document.getElementById("lightAngleVal"),
-  shadowWidthSlider: document.getElementById("shadowWidthSlider"),
-  shadowWidthVal: document.getElementById("shadowWidthVal"),
-  shadowOpacitySlider: document.getElementById("shadowOpacitySlider"),
-  shadowOpacityVal: document.getElementById("shadowOpacityVal"),
-  confBtn: document.getElementById("confBtn"),
-  jumpConfBtn: document.getElementById("jumpConfBtn"),
-  jumpConfText: document.getElementById("jumpConfText"),
-  undoBtn: document.getElementById("undoBtn"),
-  undoBtnMobile: document.getElementById("undoBtnMobile"),
-  redoBtn: document.getElementById("redoBtn"),
-  redoBtnMobile: document.getElementById("redoBtnMobile"),
-  resetBtn: document.getElementById("resetBtn"),
-  resetBtnMobile: document.getElementById("resetBtnMobile"),
-  moreBtn: document.getElementById("moreBtn"),
-  moreMenu: document.getElementById("moreMenu"),
-  exportBtn: document.getElementById("exportBtn"),
-  exportMenu: document.getElementById("exportMenu"),
-  stage: document.getElementById("stage"),
-  canvasFrame: document.getElementById("canvasFrame"),
-  canvas: document.getElementById("celCanvas"),
-  artCredit: document.getElementById("artCredit"),
-  zoomOutBtn: document.getElementById("zoomOutBtn"),
-  zoomResetBtn: document.getElementById("zoomResetBtn"),
-  zoomInBtn: document.getElementById("zoomInBtn"),
-  dropVeil: document.getElementById("dropVeil"),
-  toast: document.getElementById("toast"),
-  styleColorLabel: document.getElementById("styleColorLabel"),
-  styleColorInput: document.getElementById("styleColorInput"),
-  styleColorDot: document.getElementById("styleColorDot"),
-  styleColorHex: document.getElementById("styleColorHex"),
-  resetPaletteBtn: document.getElementById("resetPaletteBtn"),
-  paletteRow: document.getElementById("paletteRow"),
-  prevBtn: document.getElementById("prevBtn"),
-  playBtn: document.getElementById("playBtn"),
-  playIcon: document.getElementById("playIcon"),
-  nextBtn: document.getElementById("nextBtn"),
-  fpsBtn: document.getElementById("fpsBtn"),
-  framesStrip: document.getElementById("framesStrip"),
-};
-
+const els = Object.fromEntries(Array.from(document.querySelectorAll("[id]"), el => [el.id, el]));
+els.canvas = els.celCanvas;
+const exportsList = document.querySelectorAll("[data-export]");
+const tintButtons = document.querySelectorAll("[data-shadow-tint]");
 const ctx = els.canvas.getContext("2d", { willReadFrequently: false });
-const puckCtx = els.lightPuck.getContext("2d");
 
 const state = {
   demos: [],
@@ -132,10 +73,10 @@ const state = {
   undoStack: [],
   redoStack: [],
   currentFrame: 0,
-  hoverRid: -1,
+
   showOnion: false,
   showConf: false,
-  checkerBg: false,
+  velvet: false,
   playing: false,
   playRafId: 0,
   playLastTs: 0,
@@ -250,14 +191,22 @@ function isSafeHttpUrl(raw) {
   }
 }
 
-let toastTimer = 0;
-function showToast(msg, ms = 1800) {
-  els.toast.textContent = msg;
-  els.toast.hidden = false;
-  clearTimeout(toastTimer);
-  toastTimer = window.setTimeout(() => {
-    els.toast.hidden = true;
-  }, ms);
+let messageTimer;
+let openRegion = false;
+function message(text) {
+  clearTimeout(messageTimer);
+  els.message.textContent = text;
+  if (text && !openRegion && !els.stage.classList.contains("dragging")) {
+    messageTimer = window.setTimeout(() => { els.message.textContent = ""; }, 2500);
+  }
+}
+
+function warnOpenRegion(enabled) {
+  openRegion = enabled;
+  els.stage.classList.toggle("warning", enabled);
+  updateStatsGlobal();
+  message(enabled ? "OPEN REGION · SEAL THE GAP" : "");
+  renderCanvas();
 }
 
 function cloneAnchors(anchors) {
@@ -370,51 +319,32 @@ function syncToolUI() {
   const isBar = state.tool === "barrier";
   els.toolPaintBtn.setAttribute("aria-checked", String(!isBar));
   els.toolBarrierBtn.setAttribute("aria-checked", String(isBar));
-  els.toolToggleMobile.setAttribute("aria-pressed", String(isBar));
+  els.brush.classList.toggle("marker", isBar);
   els.canvas.classList.toggle("barrier-mode", isBar);
   const frameBars = state.barriers.get(state.currentFrame)?.length ?? 0;
   els.clearBarriersBtn.hidden = frameBars === 0;
-  els.clearBarriersBtnMobile.hidden = frameBars === 0;
 }
 
 function setTool(nextTool) {
   cancelActiveBarrier();
   state.tool = nextTool === "barrier" ? "barrier" : "paint";
-  state.hoverRid = -1;
+
   syncToolUI();
   updateStatsGlobal();
   renderCanvas();
 }
 
 function syncStyleColorUI() {
-  const sw = state.palette.find((s) => s.id === state.activeSwatchId);
-  if (!sw) {
-    els.styleColorLabel.classList.add("is-disabled");
-    els.styleColorInput.disabled = true;
-    els.styleColorInput.setAttribute("aria-label", "Eraser active — select a color swatch to edit");
-    els.styleColorDot.style.backgroundColor = "";
-    els.styleColorHex.textContent = "erase";
-    els.styleColorLabel.title = "Select a color swatch to edit linked style color";
-  } else {
-    const hx = normalizeHex6(sw.hex) || "#000000";
-    els.styleColorLabel.classList.remove("is-disabled");
-    els.styleColorInput.disabled = false;
-    if (els.styleColorInput.value.toLowerCase() !== hx) els.styleColorInput.value = hx;
-    els.styleColorInput.setAttribute("aria-label", `Edit linked ${sw.name} color (${hx}) across all frames`);
-    els.styleColorDot.style.backgroundColor = hx;
-    els.styleColorHex.textContent = hx;
-    els.styleColorLabel.title = `Edit linked "${sw.name}" color (${hx}) across all frames`;
-  }
+  drawPots(state.palette, state.activeSwatchId);
   els.resetPaletteBtn.hidden = !isPaletteModified();
+  const color = state.palette.find(s => s.id === state.activeSwatchId);
+  els.brush.style.setProperty("--paint", color?.hex || "#fff");
 }
 
 function updateActiveSwatchUI() {
   state.recolorDragActive = null;
-  for (const child of els.paletteRow.children) {
-    if (!(child instanceof HTMLButtonElement) || !child.dataset.swatchId) continue;
-    child.setAttribute("aria-checked", String(Number(child.dataset.swatchId) === state.activeSwatchId));
-  }
   syncStyleColorUI();
+  updateStatsGlobal();
 }
 
 function selectActiveSwatch(nextId, keepTool = false) {
@@ -430,6 +360,15 @@ function selectActiveSwatch(nextId, keepTool = false) {
 function updateStatsGlobal() {
   if (!state.cache) return;
   window.__celFillStats = {
+    activeSwatchId: state.activeSwatchId,
+    shotName: state.shotName,
+    resultRev: state.resultRev,
+    lightAngle: lightAngle(),
+    gapPx: state.gapPx,
+    zoom: state.zoom,
+    shadowWidth: state.celShadow.widthPx,
+    shadowDepth: Math.round(state.celShadow.opacity * 100),
+    openRegion,
     backend: getActiveBackend().name,
     workerActive: state.workerActive,
     analyzeMsPerFrame: Number(state.lastAnalyzeMsPerFrame.toFixed(2)),
@@ -449,16 +388,6 @@ function updateStatsGlobal() {
     height: state.height,
     uncertainFrames: findUncertainFrames().length,
   };
-}
-
-function patchSwatchChipColor(swatchId, hex) {
-  for (const child of els.paletteRow.children) {
-    if (child instanceof HTMLButtonElement && Number(child.dataset.swatchId) === swatchId) {
-      const chip = child.querySelector(".swatch-chip");
-      if (chip) chip.style.backgroundColor = hex;
-      break;
-    }
-  }
 }
 
 function applyLinkedPaletteColor(swatchId, nextHex, isCommit = false) {
@@ -482,8 +411,8 @@ function applyLinkedPaletteColor(swatchId, nextHex, isCommit = false) {
     state.paletteRev++;
     rebuildSwatchRgbMap();
     invalidateFrameRenderCache();
-    patchSwatchChipColor(swatchId, normalized);
     syncStyleColorUI();
+    renderTimeline();
     renderCanvas();
     state.lastRecolorMs = performance.now() - t0;
     updateStatsGlobal();
@@ -498,7 +427,7 @@ function applyLinkedPaletteColor(swatchId, nextHex, isCommit = false) {
         syncHistoryButtons();
       } else {
         const nFrames = state.cache ? state.cache.frames.length : 0;
-        showToast(`Linked "${sw.name}" → ${sw.hex} (${nFrames}f · ${state.lastRecolorMs.toFixed(1)}ms)`, 2000);
+        message(`Linked "${sw.name}" → ${sw.hex} (${frameCount(nFrames)} · ${state.lastRecolorMs.toFixed(1)} ms)`);
       }
     }
   }
@@ -624,117 +553,65 @@ function updateConfidenceJump() {
   const unc = findUncertainFrames();
   if (unc.length > 0) {
     els.jumpConfBtn.hidden = false;
-    els.jumpConfText.textContent = `${unc.length}?`;
+    els.jumpConfText.textContent = String(unc.length);
     els.jumpConfBtn.title = `Jump to next uncertain frame (${unc.length} to check)`;
   } else {
     els.jumpConfBtn.hidden = true;
   }
 }
 
-function drawLightPuck() {
-  const c = els.lightPuck;
-  const W = c.width;
-  const H = c.height;
-  const cx = W * 0.5;
-  const cy = H * 0.5;
-  const outerR = 52;
-  const sphereR = 23;
-  const lx = state.celShadow.lightX;
-  const ly = state.celShadow.lightY;
-  const active = state.celShadow.enabled;
+const drawPots = mountPots(els.paletteRow, {
+  select: selectActiveSwatch,
+  remix: applyLinkedPaletteColor,
+  add: () => els.newColor.click(),
+});
 
-  puckCtx.clearRect(0, 0, W, H);
+const drawGap = mountGauge(els.gapSlider, {
+  label: "Gap", kind: "gap", min: 0, max: 30,
+  change(value, commit) {
+    state.gapPx = value;
+    drawGap(value);
+    if (commit) void analyzeCurrentSequence()
+      .then(applied => { if (applied) message("Gap " + value + " px"); })
+      .catch(err => message("Analysis failed · " + err.message));
+  },
+});
 
-  puckCtx.save();
-  puckCtx.beginPath();
-  puckCtx.arc(cx, cy, outerR, 0, Math.PI * 2);
-  puckCtx.fillStyle = "#12151d";
-  puckCtx.fill();
-  puckCtx.lineWidth = 1.5;
-  puckCtx.strokeStyle = active ? "rgba(59, 130, 246, 0.55)" : "#2a2f3d";
-  puckCtx.stroke();
+const drawWidth = mountGauge(els.shadowWidthSlider, {
+  label: "Width", kind: "width", min: 4, max: 28,
+  change(value) { state.celShadow.widthPx = value; enableShadow(); },
+});
+const drawDepth = mountGauge(els.shadowOpacitySlider, {
+  label: "Depth", kind: "depth", min: 15, max: 75,
+  change(value) { state.celShadow.opacity = value / 100; enableShadow(); },
+});
+const drawBall = mountBall(els.lightPuck, angle => {
+  const radians = angle * Math.PI / 180;
+  state.celShadow.lightX = Math.cos(radians);
+  state.celShadow.lightY = Math.sin(radians);
+  enableShadow();
+});
 
-  puckCtx.strokeStyle = "rgba(147, 155, 176, 0.16)";
-  puckCtx.lineWidth = 1;
-  puckCtx.beginPath();
-  puckCtx.moveTo(cx - outerR + 6, cy);
-  puckCtx.lineTo(cx + outerR - 6, cy);
-  puckCtx.moveTo(cx, cy - outerR + 6);
-  puckCtx.lineTo(cx, cy + outerR - 6);
-  puckCtx.stroke();
-  puckCtx.beginPath();
-  puckCtx.arc(cx, cy, 38, 0, Math.PI * 2);
-  puckCtx.stroke();
-
-  const [tr, tg, tb] = hexToRgb(state.celShadow.tintHex);
-  const op = state.celShadow.opacity;
-  const baseR = 238;
-  const baseG = 216;
-  const baseB = 198;
-  const shR = Math.round(baseR * (1 - op) + ((baseR * tr) / 255) * op);
-  const shG = Math.round(baseG * (1 - op) + ((baseG * tg) / 255) * op);
-  const shB = Math.round(baseB * (1 - op) + ((baseB * tb) / 255) * op);
-
-  puckCtx.beginPath();
-  puckCtx.arc(cx, cy, sphereR, 0, Math.PI * 2);
-  puckCtx.fillStyle = `rgb(${shR}, ${shG}, ${shB})`;
-  puckCtx.fill();
-
-  puckCtx.save();
-  puckCtx.beginPath();
-  puckCtx.arc(cx, cy, sphereR, 0, Math.PI * 2);
-  puckCtx.clip();
-  puckCtx.beginPath();
-  puckCtx.arc(cx + lx * 8.5, cy + ly * 8.5, sphereR * 0.92, 0, Math.PI * 2);
-  puckCtx.fillStyle = `rgb(${baseR}, ${baseG}, ${baseB})`;
-  puckCtx.fill();
-  puckCtx.restore();
-
-  puckCtx.beginPath();
-  puckCtx.arc(cx, cy, sphereR, 0, Math.PI * 2);
-  puckCtx.strokeStyle = "rgba(18, 18, 24, 0.7)";
-  puckCtx.lineWidth = 1.5;
-  puckCtx.stroke();
-
-  const hx = cx + lx * 40;
-  const hy = cy + ly * 40;
-  puckCtx.beginPath();
-  puckCtx.moveTo(cx + lx * (sphereR + 2), cy + ly * (sphereR + 2));
-  puckCtx.lineTo(cx + lx * 32, cy + ly * 32);
-  puckCtx.strokeStyle = active ? "rgba(251, 191, 36, 0.78)" : "rgba(147, 155, 176, 0.45)";
-  puckCtx.lineWidth = 2;
-  puckCtx.stroke();
-
-  puckCtx.beginPath();
-  puckCtx.arc(hx, hy, 7.5, 0, Math.PI * 2);
-  puckCtx.fillStyle = active ? "#fbbf24" : "#64748b";
-  puckCtx.fill();
-  puckCtx.lineWidth = 2;
-  puckCtx.strokeStyle = "#ffffff";
-  puckCtx.stroke();
-  puckCtx.restore();
-
-  const deg = Math.round((Math.atan2(ly, lx) * 180) / Math.PI);
-  const degTxt = `${deg}°`;
-  els.lightAngleVal.textContent = degTxt;
-  els.lightPuck.setAttribute("aria-valuenow", String(deg));
-  els.lightPuck.setAttribute("aria-valuetext", degTxt);
+function lightAngle() {
+  return Math.round(Math.atan2(state.celShadow.lightY, state.celShadow.lightX) * 180 / Math.PI);
 }
 
 function syncShadowUI() {
   const cs = state.celShadow;
-  els.shadowBtn.setAttribute("aria-pressed", String(cs.enabled));
   els.shadowEnabledBtn.setAttribute("aria-pressed", String(cs.enabled));
-  els.shadowEnabledBtn.textContent = cs.enabled ? "On" : "Off";
-  els.shadowWidthSlider.value = String(cs.widthPx);
-  els.shadowWidthVal.textContent = `${cs.widthPx}px`;
-  const pct = Math.round(cs.opacity * 100);
-  els.shadowOpacitySlider.value = String(pct);
-  els.shadowOpacityVal.textContent = `${pct}%`;
-  for (const btn of els.shadowMenu.querySelectorAll("[data-shadow-tint]")) {
-    btn.setAttribute("aria-checked", String(btn.dataset.shadowTint.toLowerCase() === cs.tintHex.toLowerCase()));
+  els.shadowOffBtn.setAttribute("aria-pressed", String(!cs.enabled));
+  for (const button of tintButtons) {
+    button.setAttribute("aria-checked", String(button.dataset.shadowTint === cs.tintHex));
   }
-  drawLightPuck();
+  drawWidth(cs.widthPx);
+  drawDepth(Math.round(cs.opacity * 100));
+  drawBall(lightAngle(), cs.tintHex, cs.opacity, cs.widthPx);
+}
+
+function enableShadow() {
+  state.celShadow.enabled = true;
+  syncShadowUI();
+  scheduleShadowRender();
 }
 
 let shadowRenderRaf = 0;
@@ -748,16 +625,6 @@ function scheduleShadowRender() {
   });
 }
 
-function setLightDirectionFromVector(dx, dy) {
-  const len = Math.hypot(dx, dy);
-  if (!Number.isFinite(len) || len < 1e-4) return;
-  state.celShadow.lightX = dx / len;
-  state.celShadow.lightY = dy / len;
-  if (!state.celShadow.enabled) state.celShadow.enabled = true;
-  syncShadowUI();
-  scheduleShadowRender();
-}
-
 function toggleCelShadow(forceState) {
   state.celShadow.enabled = typeof forceState === "boolean" ? forceState : !state.celShadow.enabled;
   syncShadowUI();
@@ -768,113 +635,71 @@ function toggleCelShadow(forceState) {
 
 function renderPalette() {
   rebuildSwatchRgbMap();
-  els.paletteRow.textContent = "";
-
-  for (let i = 0; i < state.palette.length; i++) {
-    const sw = state.palette[i];
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = "swatch-btn";
-    btn.setAttribute("role", "radio");
-    btn.setAttribute("aria-checked", String(state.activeSwatchId === sw.id));
-    btn.title = `${sw.name} (${i + 1})`;
-    btn.dataset.swatchId = String(sw.id);
-
-    const chip = document.createElement("span");
-    chip.className = "swatch-chip";
-    chip.style.backgroundColor = sw.hex;
-    const nameEl = document.createElement("span");
-    nameEl.className = "swatch-name";
-    nameEl.textContent = sw.name;
-
-    btn.appendChild(chip);
-    btn.appendChild(nameEl);
-    btn.addEventListener("click", () => {
-      selectActiveSwatch(sw.id);
-    });
-    btn.addEventListener("dblclick", () => {
-      selectActiveSwatch(sw.id);
-      els.styleColorInput.click();
-    });
-    els.paletteRow.appendChild(btn);
-  }
-
-  const erase = document.createElement("button");
-  erase.type = "button";
-  erase.className = "swatch-btn";
-  erase.setAttribute("role", "radio");
-  erase.setAttribute("aria-checked", String(state.activeSwatchId === 0));
-  erase.title = "Erase to transparent (0)";
-  erase.dataset.swatchId = "0";
-  const eChip = document.createElement("span");
-  eChip.className = "swatch-chip eraser";
-  const eName = document.createElement("span");
-  eName.className = "swatch-name";
-  eName.textContent = "Erase";
-  erase.appendChild(eChip);
-  erase.appendChild(eName);
-  erase.addEventListener("click", () => {
-    selectActiveSwatch(0);
-  });
-  els.paletteRow.appendChild(erase);
-
-  const wrap = document.createElement("div");
-  wrap.className = "add-swatch-wrap";
-  const addBtn = document.createElement("button");
-  addBtn.type = "button";
-  addBtn.className = "swatch-btn";
-  addBtn.title = "Add color swatch";
-  addBtn.setAttribute("aria-label", "Add color swatch");
-  addBtn.textContent = "+";
-  const picker = document.createElement("input");
-  picker.type = "color";
-  picker.className = "add-swatch-input";
-  picker.value = "#7c5cbf";
-  picker.setAttribute("aria-label", "Pick custom color");
-  picker.addEventListener("change", () => {
-    state.recolorDragActive = null;
-    pushUndoSnapshot();
-    const nextId = state.palette.reduce((mx, s) => Math.max(mx, s.id), 0) + 1;
-    state.palette.push({ id: nextId, name: `Custom ${nextId}`, hex: picker.value });
-    state.activeSwatchId = nextId;
-    state.paletteRev++;
-    renderPalette();
-    updateStatsGlobal();
-  });
-  wrap.appendChild(addBtn);
-  wrap.appendChild(picker);
-  els.paletteRow.appendChild(wrap);
   syncStyleColorUI();
 }
 
-function renderTimeline() {
-  if (!state.cache) return;
-  const T = state.cache.frames.length;
-  const uncSet = new Set(findUncertainFrames().map((u) => u.t));
-  if (els.framesStrip.childElementCount !== T) {
-    els.framesStrip.textContent = "";
-    for (let t = 0; t < T; t++) {
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "frame-pill";
-      btn.setAttribute("role", "tab");
-      btn.textContent = String(t + 1);
-      btn.addEventListener("click", () => {
-        stopPlayback();
-        setFrame(t);
-      });
-      els.framesStrip.appendChild(btn);
+function drawFlat(canvas, t) {
+  const {width, height, cache, result, swatchRgbMap} = state;
+  const {regionMap, inkAlpha} = cache.frames[t];
+  const labels = result.regionLabels[t];
+  const w = canvas.width, h = canvas.height;
+  const g = canvas.getContext("2d");
+  const image = g.createImageData(w,h);
+  const pixels = image.data;
+  for (let y = 0; y < h; ++y) {
+    const row = Math.floor((y + .5) * height / h) * width;
+    for (let x = 0; x < w; ++x) {
+      const idx = row + Math.floor((x + .5) * width / w);
+      const swatch = swatchRgbMap.get(labels[regionMap[idx]]);
+      const alpha = inkAlpha[idx] / 255;
+      const off = (y*w + x)*4;
+      for (let k = 0; k < 3; k++) pixels[off+k] = (swatch?.[k] ?? 255) * (1-alpha);
+      pixels[off+3] = 255;
     }
   }
-  for (let t = 0; t < T; t++) {
-    const pill = els.framesStrip.children[t];
-    pill.setAttribute("aria-selected", String(t === state.currentFrame));
-    const hasKey = (state.edits.get(t)?.size ?? 0) > 0;
-    const hasBar = (state.barriers.get(t)?.length ?? 0) > 0;
-    pill.classList.toggle("has-key", hasKey);
-    pill.classList.toggle("has-barrier", hasBar);
-    pill.classList.toggle("low-conf", uncSet.has(t));
+  g.putImageData(image,0,0);
+}
+
+let thumbnailKey;
+function renderTimeline() {
+  if (!state.cache || !state.result) return;
+  const strip = els.framesStrip;
+  const count = state.cache.frames.length;
+  const key = state.resultRev + "/" + state.paletteRev;
+  els.frameNumber.textContent = state.currentFrame + 1;
+  const file = state.filenames?.[state.currentFrame];
+  if (file) els.filename.textContent = els.filename.title = file;
+  if (strip.childElementCount !== count) {
+    strip.replaceChildren();
+    for (let t = 0; t < count; ++t) {
+      const button = document.createElement("button");
+      button.className = "frame";
+      button.setAttribute("role", "tab");
+      button.dataset.frame = t;
+      const thumb = document.createElement("canvas");
+      const marker = document.createElement("span");
+      marker.className = "mk";
+      marker.textContent = t + 1;
+      button.append(thumb, marker);
+      button.addEventListener("click", () => { stopPlayback(); setFrame(t); });
+      strip.append(button);
+    }
   }
+  const check = new Set(findUncertainFrames().map(u => u.t));
+  for (let t = 0; t < count; ++t) {
+    const button = strip.children[t];
+    button.setAttribute("aria-selected", String(t === state.currentFrame));
+    button.tabIndex = t === state.currentFrame ? 0 : -1;
+    if (key === thumbnailKey) continue;
+    button.classList.toggle("low-conf", check.has(t));
+    button.setAttribute("aria-label", "Frame " + (t + 1) + (check.has(t) ? ", to check" : ""));
+    const thumb = button.firstElementChild;
+    const scale = Math.min(160/state.width, 108/state.height);
+    thumb.width = Math.max(1, Math.round(state.width * scale));
+    thumb.height = Math.max(1, Math.round(state.height * scale));
+    drawFlat(thumb,t);
+  }
+  thumbnailKey = key;
 }
 
 function rebuildBaseFramePixels(t) {
@@ -894,7 +719,7 @@ function rebuildBaseFramePixels(t) {
   const prevInk = state.showOnion && t > 0 ? state.cache.frames[t - 1].inkAlpha : null;
   const nextInk = state.showOnion && t + 1 < T ? state.cache.frames[t + 1].inkAlpha : null;
   const showConf = state.showConf;
-  const checker = state.checkerBg;
+  const velvet = state.velvet;
 
   const shAlpha = getFrameShadowAlpha(t);
   const shOp = state.celShadow.opacity;
@@ -923,15 +748,15 @@ function rebuildBaseFramePixels(t) {
         g = Math.floor(g * invM + ((g * tg) / 255) * m + 0.5);
         b = Math.floor(b * invM + ((b * tb) / 255) * m + 0.5);
       }
-    } else if (checker) {
+    } else if (velvet) {
       alpha = 0;
     }
 
     if (showConf && rid > 0 && frame.regions[rid].area >= MIN_TRIAGE_AREA && rConf[rid] < LOW_CONF_THRESH) {
       const tint = Math.min(0.68, 0.42 + (LOW_CONF_THRESH - rConf[rid]) * 2.0);
-      r = Math.round(r * (1 - tint) + 236 * tint);
-      g = Math.round(g * (1 - tint) + 46 * tint);
-      b = Math.round(b * (1 - tint) + 153 * tint);
+      r = Math.round(r * (1 - tint) + 216 * tint);
+      g = Math.round(g * (1 - tint) + 52 * tint);
+      b = Math.round(b * (1 - tint) + 42 * tint);
       alpha = 255;
     }
 
@@ -1004,15 +829,12 @@ function drawBarrierGuides(t) {
       ctx.lineTo(pts[0][0] + 0.5, pts[0][1] + 0.5);
     } else {
       for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i][0], pts[i][1]);
-    }
-    ctx.setLineDash([]);
-    ctx.strokeStyle = live ? "rgba(15, 23, 42, 0.85)" : isBarTool ? "rgba(15, 23, 42, 0.65)" : "rgba(15, 23, 42, 0.35)";
-    ctx.lineWidth = live ? 4.2 : 3.4;
-    ctx.stroke();
 
-    ctx.setLineDash(live ? [6, 4] : [5, 4]);
-    ctx.strokeStyle = live ? "#38bdf8" : isBarTool ? "rgba(56, 189, 248, 0.92)" : "rgba(56, 189, 248, 0.55)";
-    ctx.lineWidth = live ? 2.2 : 1.7;
+    }
+    ctx.setLineDash([0.5, 5]);
+    ctx.strokeStyle = "#d8342a";
+    ctx.globalAlpha = live || isBarTool ? 1 : .68;
+    ctx.lineWidth = live ? 3 : 2;
     ctx.stroke();
   };
 
@@ -1040,7 +862,7 @@ function renderCanvas() {
   const shKey = cs.enabled
     ? `1|${cs.lightX.toFixed(4)}|${cs.lightY.toFixed(4)}|${cs.widthPx}|${cs.opacity.toFixed(3)}|${cs.tintHex}`
     : "0";
-  const key = `${t}|${state.resultRev}|${state.showOnion}|${state.showConf}|${state.checkerBg}|${state.palette.length}|${state.paletteRev}|${shKey}`;
+  const key = `${t}|${state.resultRev}|${state.showOnion}|${state.showConf}|${state.velvet}|${state.palette.length}|${state.paletteRev}|${shKey}`;
   if (baseFrameKey !== key) {
     rebuildBaseFramePixels(t);
     baseFrameKey = key;
@@ -1050,31 +872,18 @@ function renderCanvas() {
   data.set(basePixels);
 
   const frame = state.cache.frames[t];
-  if (state.tool === "paint" && state.hoverRid > 0 && state.hoverRid < frame.nRegions) {
-    const reg = frame.regions[state.hoverRid];
-    const [x0, y0, x1, y1] = reg.bbox;
-    const rm = frame.regionMap;
-    const rid = state.hoverRid;
-    for (let y = y0; y <= y1; y++) {
-      const row = y * W;
-      for (let x = x0; x <= x1; x++) {
-        if (rm[row + x] === rid) {
-          const off = (row + x) << 2;
-          if (data[off + 3] === 0) {
-            data[off] = 59;
-            data[off + 1] = 130;
-            data[off + 2] = 246;
-            data[off + 3] = 48;
-          } else {
-            data[off] = Math.round(data[off] * 0.85 + 59 * 0.15);
-            data[off + 1] = Math.round(data[off + 1] * 0.85 + 130 * 0.15);
-            data[off + 2] = Math.round(data[off + 2] * 0.85 + 246 * 0.15);
-          }
-        }
-      }
+  if (openRegion && !state.playing) {
+    for (let i = 0; i < frame.regionMap.length; i++) {
+      if (frame.regionMap[i] !== 0 || frame.inkAlpha[i] > 30 || (i%W + Math.floor(i/W))%10 >= 3) continue;
+      const off = i*4;
+      const base = data[off+3] / 255 * .65;
+      const alpha = base + .35;
+      data[off] = (data[off]*base + 216*.35)/alpha;
+      data[off+1] = (data[off+1]*base + 52*.35)/alpha;
+      data[off+2] = (data[off+2]*base + 42*.35)/alpha;
+      data[off+3] = 255*alpha;
     }
   }
-
   ctx.putImageData(imgDataCache, 0, 0);
   drawBarrierGuides(t);
 
@@ -1099,7 +908,7 @@ function renderCanvas() {
       ctx.beginPath();
       ctx.arc(reg.cx, reg.cy, 20, 0, Math.PI * 2);
       ctx.stroke();
-      ctx.strokeStyle = "#06b6d4";
+      ctx.strokeStyle = "#d8342a";
       ctx.lineWidth = 2.5;
       ctx.setLineDash([6, 4]);
       ctx.beginPath();
@@ -1118,6 +927,8 @@ function applyZoomTransform() {
   }
   els.canvasFrame.style.transform = `translate(${state.panX}px, ${state.panY}px) scale(${state.zoom})`;
   els.zoomResetBtn.textContent = `${Math.round(state.zoom * 100)}%`;
+  els.canvasFrame.classList.toggle("pannable", state.zoom > 1);
+  updateStatsGlobal();
 }
 
 function setZoom(nextZoom) {
@@ -1130,24 +941,32 @@ function setFrame(t) {
   cancelActiveBarrier();
   const T = state.cache.frames.length;
   state.currentFrame = ((t % T) + T) % T;
-  state.hoverRid = -1;
+
   syncToolUI();
   renderTimeline();
   renderCanvas();
   updateStatsGlobal();
-  if (!state.playing) {
-    const pill = els.framesStrip.children[state.currentFrame];
-    if (pill) pill.scrollIntoView({ block: "nearest", inline: "nearest" });
+  const strip = els.framesStrip;
+  const tab = strip.children[state.currentFrame];
+  if (!tab) return;
+  if (strip.scrollWidth > strip.clientWidth) {
+    const left = tab.offsetLeft;
+    strip.scrollLeft = Math.max(left + tab.offsetWidth - strip.clientWidth, Math.min(left, strip.scrollLeft));
   }
+  if (strip.scrollHeight > strip.clientHeight) {
+    const top = tab.offsetTop;
+    strip.scrollTop = Math.max(top + tab.offsetHeight + 4 - strip.clientHeight, Math.min(top - 12, strip.scrollTop));
+  }
+  if (!state.playing && strip.contains(document.activeElement)) tab.focus({ preventScroll: true });
 }
 
 function syncHistoryButtons() {
   const noUndo = state.undoStack.length === 0;
   const noRedo = state.redoStack.length === 0;
   els.undoBtn.disabled = noUndo;
-  els.undoBtnMobile.disabled = noUndo;
+
   els.redoBtn.disabled = noRedo;
-  els.redoBtnMobile.disabled = noRedo;
+
 }
 
 function pushUndoSnapshot() {
@@ -1198,6 +1017,7 @@ function paintAtCanvasPoint(clientX, clientY, eyedropper = false) {
 
   const t = state.currentFrame;
   const rid = state.cache.frames[t].regionMap[y * state.width + x];
+  if (rid === 0 && !eyedropper && state.activeSwatchId) warnOpenRegion(true);
   if (rid <= 0) return;
 
   if (eyedropper) {
@@ -1210,7 +1030,13 @@ function paintAtCanvasPoint(clientX, clientY, eyedropper = false) {
   const W = state.width;
   state.anchors = state.anchors.filter((a) => !(a.frame === t && rm[a.y * W + a.x] === rid));
   state.anchors.push({ frame: t, x, y, label: state.activeSwatchId });
+  const previous = state.result.regionLabels;
   runPropagation();
+  const followed = previous.filter((labels, index) => index !== t &&
+    labels.some((label, i) => label !== state.result.regionLabels[index][i])).length;
+  const action = state.activeSwatchId ? "painted" : "erased";
+  const count = frameCount(followed);
+  message(`Frame ${t + 1} ${action} · ${count} followed · ${state.lastRippleMs.toFixed(1)} ms`);
 }
 
 function buildBarrierMasksEntries(barriers, width, height) {
@@ -1226,7 +1052,7 @@ async function runAnalyzeOnData(lineGrays, width, height, gapPx, barriers) {
   const barrierEntries = buildBarrierMasksEntries(barriers, width, height);
   if (state.workerActive && workerInst) {
     if (width * height * lineGrays.length >= 6_000_000) {
-      showToast(`Analyzing ${lineGrays.length}f…`, 15000);
+      message(`Analyzing ${frameCount(lineGrays.length)}…`);
     }
     try {
       const graysCopy = lineGrays.map((g) => g.slice());
@@ -1335,13 +1161,13 @@ function enqueueBarrierFramesUpdate(frameIdxs, announceLabel = null) {
         state.lastBarrierUpdateMs = performance.now() - tStart;
         runPropagation();
         if (announceLabel) {
-          showToast(`${announceLabel} · ${(state.lastBarrierUpdateMs + state.lastRippleMs).toFixed(1)}ms`, 1800);
+          message(`${announceLabel} · ${Math.round(state.lastBarrierUpdateMs + state.lastRippleMs)} ms`);
         }
         return;
       } catch (err) {
         if (shotTok !== state.shotToken) return;
         if (isDeterministicCoreError(err)) {
-          showToast(`Barrier error: ${err.message}`, 3200);
+          message(`Seal error: ${err.message}`);
           return;
         }
         console.warn("Worker batchUpdateFrames failed; falling back to main thread:", err);
@@ -1360,7 +1186,7 @@ function enqueueBarrierFramesUpdate(frameIdxs, announceLabel = null) {
     state.lastBarrierUpdateMs = performance.now() - tStart;
     runPropagation();
     if (announceLabel) {
-      showToast(`${announceLabel} · ${(state.lastBarrierUpdateMs + state.lastRippleMs).toFixed(1)}ms`, 1800);
+      message(`${announceLabel} · ${Math.round(state.lastBarrierUpdateMs + state.lastRippleMs)} ms`);
     }
   };
 
@@ -1419,9 +1245,6 @@ async function loadDemo(demo) {
   setZoom(1);
   state.activeDemo = demo;
   state.shotName = sanitizeFilename(demo.id);
-  const oldCust = els.demoSelect.querySelector('option[value="__upload__"]');
-  if (oldCust) oldCust.remove();
-  els.demoSelect.value = demo.id;
   state.width = demo.width;
   state.height = demo.height;
   state.fps = demo.fps === 24 ? 24 : 12;
@@ -1449,19 +1272,36 @@ async function loadDemo(demo) {
   syncHistoryButtons();
   syncGapUI();
   syncToolUI();
-  els.fpsBtn.textContent = `${state.fps}fps`;
-  if (els.artCredit) {
-    if (demo.creditShort && isSafeHttpUrl(demo.sourceUrl)) {
-      els.artCredit.textContent = demo.creditShort;
-      els.artCredit.href = demo.sourceUrl;
-      els.artCredit.title = demo.credit || demo.creditShort;
-      els.artCredit.hidden = false;
-    } else {
-      els.artCredit.hidden = true;
-    }
-  }
+  els.fpsBtn.textContent = `${state.fps} fps`;
+  syncShot();
   renderPalette();
   runPropagation();
+}
+
+function frameCount(count) {
+  return count + (count === 1 ? " frame" : " frames");
+}
+
+function syncShot(filenames = null) {
+  state.filenames = filenames;
+  const demo = state.activeDemo;
+  for (const btn of document.querySelectorAll("[data-demo]")) {
+    btn.setAttribute("aria-pressed", String(btn.dataset.demo === demo?.id));
+  }
+  els.artCredit.hidden = !demo?.creditShort || !isSafeHttpUrl(demo.sourceUrl);
+  if (!els.artCredit.hidden) {
+    const by = document.createElement("span");
+    by.textContent = " · Morevna Project";
+    els.artCredit.replaceChildren("Ochy-Bala", by, " · CC-BY 4.0");
+    els.artCredit.href = demo.sourceUrl;
+    els.artCredit.title = demo.credit || demo.creditShort;
+  }
+  els.filename.hidden = !filenames;
+  els.dimensions.textContent = state.width + " × " + state.height + " · " + frameCount(state.lineGrays.length);
+  els.framesStrip.scrollLeft = 0;
+  openRegion = false;
+  els.stage.classList.remove("warning");
+  message("");
 }
 
 async function loadUploadedFiles(fileList) {
@@ -1470,7 +1310,7 @@ async function loadUploadedFiles(fileList) {
       .filter((f) => f.type.startsWith("image/"))
       .sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
     if (files.length === 0) {
-      showToast("No image files selected", 2200);
+      message("No image files selected");
       return;
     }
 
@@ -1525,16 +1365,7 @@ async function loadUploadedFiles(fileList) {
     state.shotToken++;
     setZoom(1);
     state.activeDemo = null;
-    if (els.artCredit) els.artCredit.hidden = true;
     state.shotName = sanitizeFilename(files[0].name.replace(/\.[^.]+$/, ""));
-    let custOpt = els.demoSelect.querySelector('option[value="__upload__"]');
-    if (!custOpt) {
-      custOpt = document.createElement("option");
-      custOpt.value = "__upload__";
-      els.demoSelect.appendChild(custOpt);
-    }
-    custOpt.textContent = `${state.shotName} (${grays.length}f)`;
-    els.demoSelect.value = "__upload__";
     state.width = W;
     state.height = H;
     state.lineGrays = grays;
@@ -1552,38 +1383,35 @@ async function loadUploadedFiles(fileList) {
     state.cache = analyzed.cache;
     state.lastAnalyzeMsPerFrame = analyzed.msPerFrame;
 
+    syncShot(files.map(file => file.name));
     syncHistoryButtons();
     syncToolUI();
     renderPalette();
     runPropagation();
 
-    const suffix = paddedCount > 0 ? ` (${paddedCount} fitted to ${W}×${H})` : "";
-    showToast(`Loaded ${grays.length}f · ${W}×${H}${suffix}`, 2400);
+    const suffix = paddedCount > 0 ? ` (${paddedCount} fitted to ${W} × ${H})` : "";
+    message(`Loaded ${frameCount(grays.length)} · ${W} × ${H}${suffix}`);
   } catch (err) {
-    console.error(err);
-    showToast(`Load error: ${err?.message || err}`, 3600);
+    message(`Load error: ${err?.message || err}`);
   }
 }
 
 function syncGapUI() {
-  els.gapSlider.value = String(state.gapPx);
-  els.gapVal.textContent = `${state.gapPx}px`;
-  els.gapSliderMobile.value = String(state.gapPx);
-  els.gapValMobile.textContent = `${state.gapPx}px`;
+  drawGap(state.gapPx);
 }
 
 function toggleOnion() {
   state.showOnion = !state.showOnion;
   els.onionBtn.setAttribute("aria-pressed", String(state.showOnion));
-  els.onionBtnMobile.setAttribute("aria-checked", String(state.showOnion));
+
   renderCanvas();
 }
 
-function toggleChecker() {
-  state.checkerBg = !state.checkerBg;
-  els.bgBtn.setAttribute("aria-pressed", String(state.checkerBg));
-  els.bgBtnMobile.setAttribute("aria-checked", String(state.checkerBg));
-  els.canvasFrame.classList.toggle("checker", state.checkerBg);
+function toggleVelvet() {
+  state.velvet = !state.velvet;
+  els.bgBtn.setAttribute("aria-pressed", String(state.velvet));
+
+  els.stage.classList.toggle("velvet", state.velvet);
   renderCanvas();
 }
 
@@ -1613,6 +1441,7 @@ function restoreHistorySnapshot(snap) {
   } else if (anchorsChanged) {
     runPropagation();
   } else {
+    renderTimeline();
     invalidateFrameRenderCache();
     renderCanvas();
     updateStatsGlobal();
@@ -1647,11 +1476,12 @@ function doResetPalette() {
   }
   state.paletteRev++;
   renderPalette();
+  renderTimeline();
   invalidateFrameRenderCache();
   renderCanvas();
   state.lastRecolorMs = performance.now() - t0;
   updateStatsGlobal();
-  showToast(`Palette reset (${state.lastRecolorMs.toFixed(1)}ms)`, 1800);
+  message(`Palette reset (${state.lastRecolorMs.toFixed(1)} ms)`);
 }
 
 function doClearCurrentBarriers() {
@@ -1662,7 +1492,7 @@ function doClearCurrentBarriers() {
   pushUndoSnapshot();
   state.barriers.delete(t);
   syncToolUI();
-  void enqueueBarrierFramesUpdate([t], "Barriers cleared");
+  void enqueueBarrierFramesUpdate([t], "Seals cleared");
 }
 
 function doResetEdits() {
@@ -1691,7 +1521,9 @@ function stopPlayback() {
     state.playRafId = 0;
   }
   els.playBtn.setAttribute("aria-label", "Play");
-  els.playIcon.innerHTML = `<path d="M7 5v14l12-7-12-7Z"/>`;
+  els.playBtn.setAttribute("aria-pressed", String(state.playing));
+  els.playBtn.textContent = state.playing ? "❚❚" : "▶";
+  els.brush.hidden = true;
   renderCanvas();
   updateStatsGlobal();
 }
@@ -1721,27 +1553,12 @@ function togglePlayback() {
   state.playLastTs = performance.now();
   state.playAccumMs = 0;
   els.playBtn.setAttribute("aria-label", "Pause");
-  els.playIcon.innerHTML = `<rect x="6" y="5" width="4" height="14"/><rect x="14" y="5" width="4" height="14"/>`;
+  els.playBtn.setAttribute("aria-pressed", String(state.playing));
+  els.playBtn.textContent = state.playing ? "❚❚" : "▶";
+  els.brush.hidden = true;
   renderCanvas();
   updateStatsGlobal();
   state.playRafId = window.requestAnimationFrame(playStep);
-}
-
-function closeMenus(restoreFocus = false) {
-  const wasExport = !els.exportMenu.hidden;
-  const wasMore = !els.moreMenu.hidden;
-  const wasShadow = !els.shadowMenu.hidden;
-  els.exportMenu.hidden = true;
-  els.exportBtn.setAttribute("aria-expanded", "false");
-  els.moreMenu.hidden = true;
-  els.moreBtn.setAttribute("aria-expanded", "false");
-  els.shadowMenu.hidden = true;
-  els.shadowBtn.setAttribute("aria-expanded", "false");
-  if (restoreFocus) {
-    if (wasExport) els.exportBtn.focus();
-    else if (wasShadow) els.shadowBtn.focus();
-    else if (wasMore) els.moreBtn.focus();
-  }
 }
 
 function triggerDownload(bytes, filename, mime) {
@@ -1752,16 +1569,16 @@ function triggerDownload(bytes, filename, mime) {
   a.download = filename;
   document.body.appendChild(a);
   a.click();
+  els.shipped.textContent = els.shipped.title = filename;
   a.remove();
   window.setTimeout(() => URL.revokeObjectURL(url), 4000);
 }
 
 async function handleExport(kind) {
   if (!state.cache || !state.result || state.exportBusy) return;
-  closeMenus(true);
   state.exportBusy = true;
-  els.exportBtn.disabled = true;
-  showToast("Exporting…", 10000);
+  for (const btn of exportsList) btn.disabled = true;
+  message("Exporting…");
   await new Promise((r) => window.requestAnimationFrame(() => r()));
   try {
     const base = sanitizeFilename(state.shotName);
@@ -1770,23 +1587,23 @@ async function handleExport(kind) {
     if (kind === "psd") {
       const bytes = exportLayeredPsd(state.cache, state.result, palSnapshot, state.currentFrame, shadowOpts);
       triggerDownload(bytes, `${base}_f${state.currentFrame + 1}.psd`, "image/vnd.adobe.photoshop");
-      showToast(`Exported ${base}_f${state.currentFrame + 1}.psd`);
+      message(`Exported ${base}_f${state.currentFrame + 1}.psd`);
     } else if (kind === "psd-zip") {
       const bytes = exportPsdSequenceZip(state.cache, state.result, palSnapshot, shadowOpts);
       triggerDownload(bytes, `${base}_psd.zip`, "application/zip");
-      showToast(`Exported ${base}_psd.zip`);
+      message(`Exported ${base}_psd.zip`);
     } else if (kind === "flat-zip") {
       const bytes = await exportFlatPngSequenceZip(state.cache, state.result, palSnapshot, false, shadowOpts);
       triggerDownload(bytes, `${base}_flats.zip`, "application/zip");
-      showToast(`Exported ${base}_flats.zip`);
+      message(`Exported ${base}_flats.zip`);
     } else if (kind === "mattes-zip") {
       const bytes = await exportColorMattesZip(state.cache, state.result, palSnapshot);
       triggerDownload(bytes, `${base}_mattes.zip`, "application/zip");
-      showToast(`Exported ${base}_mattes.zip`);
+      message(`Exported ${base}_mattes.zip`);
     } else if (kind === "ora") {
       const bytes = await exportLayeredOra(state.cache, state.result, palSnapshot, state.currentFrame, shadowOpts);
       triggerDownload(bytes, `${base}_f${state.currentFrame + 1}.ora`, "image/openraster");
-      showToast(`Exported ${base}_f${state.currentFrame + 1}.ora`);
+      message(`Exported ${base}_f${state.currentFrame + 1}.ora`);
     } else if (kind === "spritesheet-zip") {
       const { zipBytes } = await exportSpritesheetBundle(
         state.cache,
@@ -1796,33 +1613,35 @@ async function handleExport(kind) {
         shadowOpts
       );
       triggerDownload(zipBytes, `${base}_spritesheet.zip`, "application/zip");
-      showToast(`Exported ${base}_spritesheet.zip`);
+      message(`Exported ${base}_spritesheet.zip`);
     }
   } catch (err) {
     console.error(err);
-    showToast(`Export failed: ${err?.message || err}`, 3600);
+    message(`Export failed: ${err?.message || err}`);
   } finally {
     state.exportBusy = false;
-    els.exportBtn.disabled = false;
+    for (const btn of exportsList) btn.disabled = false;
   }
 }
 
 function bindEvents() {
-  els.demoSelect.addEventListener("change", () => {
-    const demo = state.demos.find((d) => d.id === els.demoSelect.value);
-    if (demo) {
-      void loadDemo(demo).catch((err) => {
-        console.error(err);
-        showToast(`Load error: ${err?.message || err}`, 3600);
-      });
-    }
-  });
-
+  function clearCaption() {
+    if (openRegion) warnOpenRegion(false);
+    else if (els.message.textContent) message("");
+  }
+  document.addEventListener("click", e => {
+    if (e.target.closest("button")) clearCaption();
+  }, true);
+  for (const event of ["pointerdown", "keydown", "dragenter", "change", "wheel"]) {
+    document.addEventListener(event, clearCaption, { capture: true, passive: true });
+  }
+  for (const button of document.querySelectorAll("[data-demo]")) {
+    button.addEventListener("click", () => {
+      const demo = state.demos.find(d => d.id === button.dataset.demo);
+      if (demo) loadDemo(demo).catch(err => message("Load error · " + err.message));
+    });
+  }
   els.openBtn.addEventListener("click", () => els.fileInput.click());
-  els.openBtnMobile.addEventListener("click", () => {
-    closeMenus();
-    els.fileInput.click();
-  });
   els.fileInput.addEventListener("change", () => {
     if (els.fileInput.files?.length) void loadUploadedFiles(els.fileInput.files);
     els.fileInput.value = "";
@@ -1830,121 +1649,18 @@ function bindEvents() {
 
   els.toolPaintBtn.addEventListener("click", () => setTool("paint"));
   els.toolBarrierBtn.addEventListener("click", () => setTool("barrier"));
-  els.toolToggleMobile.addEventListener("click", () => setTool(state.tool === "barrier" ? "paint" : "barrier"));
   els.clearBarriersBtn.addEventListener("click", doClearCurrentBarriers);
-  els.clearBarriersBtnMobile.addEventListener("click", () => {
-    closeMenus();
-    doClearCurrentBarriers();
-  });
-
-  const onGapInput = (val) => {
-    state.gapPx = Number(val);
-    syncGapUI();
-  };
-  const onGapCommit = () => {
-    void analyzeCurrentSequence()
-      .then((applied) => {
-        if (applied) showToast(`Gap ${state.gapPx}px`);
-      })
-      .catch((err) => {
-        console.error(err);
-        showToast(`Analyze error: ${err?.message || err}`, 3600);
-      });
-  };
-  els.gapSlider.addEventListener("input", (e) => onGapInput(e.target.value));
-  els.gapSlider.addEventListener("change", onGapCommit);
-  els.gapSliderMobile.addEventListener("input", (e) => onGapInput(e.target.value));
-  els.gapSliderMobile.addEventListener("change", onGapCommit);
-
   els.onionBtn.addEventListener("click", toggleOnion);
-  els.onionBtnMobile.addEventListener("click", toggleOnion);
-  els.bgBtn.addEventListener("click", toggleChecker);
-  els.bgBtnMobile.addEventListener("click", toggleChecker);
+  els.bgBtn.addEventListener("click", toggleVelvet);
   els.confBtn.addEventListener("click", toggleConf);
-
-  // Cel Shadow popover + Light Puck controls
-  els.shadowBtn.addEventListener("click", (e) => {
-    e.stopPropagation();
-    const open = els.shadowMenu.hidden;
-    closeMenus();
-    if (open) {
-      if (!state.celShadow.enabled) toggleCelShadow(true);
-      els.shadowMenu.hidden = false;
-      els.shadowBtn.setAttribute("aria-expanded", "true");
-      drawLightPuck();
-    }
-  });
-  els.shadowMenu.addEventListener("click", (e) => e.stopPropagation());
-  els.shadowEnabledBtn.addEventListener("click", () => toggleCelShadow());
-
-  let puckDragging = false;
-  const updatePuckFromEvent = (e) => {
-    const r = els.lightPuck.getBoundingClientRect();
-    if (r.width <= 0 || r.height <= 0) return;
-    const dx = e.clientX - (r.left + r.width * 0.5);
-    const dy = e.clientY - (r.top + r.height * 0.5);
-    setLightDirectionFromVector(dx, dy);
-  };
-  els.lightPuck.addEventListener("pointerdown", (e) => {
-    puckDragging = true;
-    try {
-      els.lightPuck.setPointerCapture(e.pointerId);
-    } catch (_) {
-      // ignore synthetic events
-    }
-    updatePuckFromEvent(e);
-  });
-  els.lightPuck.addEventListener("pointermove", (e) => {
-    if (puckDragging) updatePuckFromEvent(e);
-  });
-  els.lightPuck.addEventListener("pointerup", () => {
-    puckDragging = false;
-  });
-  els.lightPuck.addEventListener("pointercancel", () => {
-    puckDragging = false;
-  });
-  els.lightPuck.addEventListener("keydown", (e) => {
-    if (e.key === "Home") {
-      e.preventDefault();
-      setLightDirectionFromVector(-Math.SQRT1_2, -Math.SQRT1_2);
-      return;
-    }
-    if (e.key === "End") {
-      e.preventDefault();
-      setLightDirectionFromVector(Math.SQRT1_2, Math.SQRT1_2);
-      return;
-    }
-    let step = 0;
-    if (e.key === "ArrowRight" || e.key === "ArrowUp") step = 15;
-    else if (e.key === "ArrowLeft" || e.key === "ArrowDown") step = -15;
-    if (step !== 0) {
-      e.preventDefault();
-      const ang = Math.atan2(state.celShadow.lightY, state.celShadow.lightX) + (step * Math.PI) / 180;
-      setLightDirectionFromVector(Math.cos(ang), Math.sin(ang));
-    }
-  });
-
-  els.shadowWidthSlider.addEventListener("input", (e) => {
-    state.celShadow.widthPx = Number(e.target.value);
-    if (!state.celShadow.enabled) state.celShadow.enabled = true;
-    syncShadowUI();
-    scheduleShadowRender();
-  });
-  els.shadowOpacitySlider.addEventListener("input", (e) => {
-    state.celShadow.opacity = Number(e.target.value) / 100;
-    if (!state.celShadow.enabled) state.celShadow.enabled = true;
-    syncShadowUI();
-    scheduleShadowRender();
-  });
-  for (const btn of els.shadowMenu.querySelectorAll("[data-shadow-tint]")) {
-    btn.addEventListener("click", () => {
-      state.celShadow.tintHex = btn.dataset.shadowTint;
-      if (!state.celShadow.enabled) state.celShadow.enabled = true;
-      syncShadowUI();
-      scheduleShadowRender();
+  els.shadowEnabledBtn.addEventListener("click", () => toggleCelShadow(true));
+  els.shadowOffBtn.addEventListener("click", () => toggleCelShadow(false));
+  for (const button of tintButtons) {
+    button.addEventListener("click", () => {
+      state.celShadow.tintHex = button.dataset.shadowTint;
+      enableShadow();
     });
   }
-
   els.jumpConfBtn.addEventListener("click", () => {
     stopPlayback();
     const unc = findUncertainFrames();
@@ -1960,79 +1676,27 @@ function bindEvents() {
   });
 
   els.undoBtn.addEventListener("click", doUndo);
-  els.undoBtnMobile.addEventListener("click", () => {
-    doUndo();
-    closeMenus(true);
-  });
   els.redoBtn.addEventListener("click", doRedo);
-  els.redoBtnMobile.addEventListener("click", () => {
-    doRedo();
-    closeMenus(true);
-  });
   els.resetBtn.addEventListener("click", doResetEdits);
-  els.resetBtnMobile.addEventListener("click", () => {
-    closeMenus(true);
-    doResetEdits();
-  });
-
-  els.styleColorInput.addEventListener("input", (e) => {
-    if (state.activeSwatchId > 0) applyLinkedPaletteColor(state.activeSwatchId, e.target.value, false);
-  });
-  els.styleColorInput.addEventListener("change", (e) => {
-    if (state.activeSwatchId > 0) applyLinkedPaletteColor(state.activeSwatchId, e.target.value, true);
-  });
-  els.styleColorInput.addEventListener("blur", () => {
+  els.newColor.addEventListener("change", () => {
     state.recolorDragActive = null;
+    pushUndoSnapshot();
+    const nextId = state.palette.reduce((mx, s) => Math.max(mx, s.id), 0) + 1;
+    state.palette.push({ id: nextId, name: `Custom ${nextId}`, hex: els.newColor.value });
+    state.activeSwatchId = nextId;
+    state.paletteRev++;
+    renderPalette();
+    updateStatsGlobal();
+    setTool("paint");
   });
+  for (const button of exportsList) {
+    button.addEventListener("click", () => handleExport(button.dataset.export));
+  }
   els.resetPaletteBtn.addEventListener("click", doResetPalette);
 
   els.zoomInBtn.addEventListener("click", () => setZoom(state.zoom + 0.5));
   els.zoomOutBtn.addEventListener("click", () => setZoom(state.zoom - 0.5));
   els.zoomResetBtn.addEventListener("click", () => setZoom(1));
-
-  els.exportBtn.addEventListener("click", (e) => {
-    e.stopPropagation();
-    const open = els.exportMenu.hidden;
-    closeMenus();
-    els.exportMenu.hidden = !open;
-    els.exportBtn.setAttribute("aria-expanded", String(open));
-    if (open) {
-      const firstItem = els.exportMenu.querySelector('[role="menuitem"]');
-      if (firstItem instanceof HTMLElement) firstItem.focus();
-    }
-  });
-  els.exportMenu.addEventListener("click", (e) => {
-    const btn = e.target.closest("[data-export]");
-    if (btn) void handleExport(btn.dataset.export);
-  });
-  els.exportMenu.addEventListener("keydown", (e) => {
-    const items = Array.from(els.exportMenu.querySelectorAll('[role="menuitem"]'));
-    const cur = items.indexOf(document.activeElement);
-    if (e.key === "ArrowDown") {
-      e.preventDefault();
-      items[(cur + 1) % items.length]?.focus();
-    } else if (e.key === "ArrowUp") {
-      e.preventDefault();
-      items[(cur - 1 + items.length) % items.length]?.focus();
-    }
-  });
-
-  els.moreBtn.addEventListener("click", (e) => {
-    e.stopPropagation();
-    const open = els.moreMenu.hidden;
-    closeMenus();
-    els.moreMenu.hidden = !open;
-    els.moreBtn.setAttribute("aria-expanded", String(open));
-    if (open) {
-      const firstItem = els.moreMenu.querySelector("button:not([hidden])");
-      if (firstItem instanceof HTMLElement) firstItem.focus();
-    }
-  });
-
-  document.addEventListener("click", (e) => {
-    if (!e.target.closest(".menu-wrap")) closeMenus();
-  });
-
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) stopPlayback();
   });
@@ -2049,23 +1713,33 @@ function bindEvents() {
   els.playBtn.addEventListener("click", togglePlayback);
   els.fpsBtn.addEventListener("click", () => {
     state.fps = state.fps === 12 ? 24 : 12;
-    els.fpsBtn.textContent = `${state.fps}fps`;
+    els.fpsBtn.textContent = `${state.fps} fps`;
     state.playAccumMs = 0;
     updateStatsGlobal();
   });
 
-  // Pointer handling: single-pointer Barrier Pen drawing OR Paint bucket + zoom pan
+  function moveBrush(e) {
+    const gate = els.gate.getBoundingClientRect();
+    els.brush.hidden = state.playing;
+    els.brush.style.left = ((e.clientX - gate.left) * els.gate.clientWidth / gate.width) + "px";
+    els.brush.style.top = ((e.clientY - gate.top) * els.gate.clientHeight / gate.height) + "px";
+  }
+  els.canvas.addEventListener("pointermove", moveBrush);
+  els.canvas.addEventListener("pointerleave", () => { els.brush.hidden = true; });
   let dragStart = null;
   let didDrag = false;
 
   els.canvas.addEventListener("pointerdown", (e) => {
+    if (!e.isPrimary || !state.cache) return;
+    stopPlayback();
+    moveBrush(e);
     if (e.button === 2 || e.altKey) {
       paintAtCanvasPoint(e.clientX, e.clientY, true);
       return;
     }
     if (state.tool === "barrier" && e.button !== 1) {
       if (state.barrierPointerId !== null) return;
-      const pt = clientToCanvasXY(e.clientX, e.clientY, true);
+      const pt = clientToCanvasXY(e.clientX, e.clientY, false);
       if (!pt) return;
       stopPlayback();
       state.barrierPointerId = e.pointerId;
@@ -2112,16 +1786,11 @@ function bindEvents() {
         return;
       }
     }
-    if (state.tool !== "paint" || e.pointerType !== "mouse" || !state.cache) return;
-    const pt = clientToCanvasXY(e.clientX, e.clientY, false);
-    const nextRid = pt ? state.cache.frames[state.currentFrame].regionMap[pt[1] * state.width + pt[0]] : -1;
-    if (nextRid !== state.hoverRid) {
-      state.hoverRid = nextRid;
-      renderCanvas();
-    }
   });
 
   els.canvas.addEventListener("pointerup", (e) => {
+    if (!e.isPrimary) return;
+    if (e.pointerType !== "mouse") els.brush.hidden = true;
     if (state.barrierPointerId !== null) {
       if (e.pointerId !== state.barrierPointerId) return;
       const pts = state.activeBarrierStroke;
@@ -2140,7 +1809,7 @@ function bindEvents() {
           arr.push({ points: pts });
           state.barriers.set(t, arr);
           syncToolUI();
-          void enqueueBarrierFramesUpdate([t], "Barrier sealed");
+          void enqueueBarrierFramesUpdate([t], "Sealed");
         } else {
           renderCanvas();
         }
@@ -2157,6 +1826,7 @@ function bindEvents() {
   });
 
   els.canvas.addEventListener("pointercancel", (e) => {
+    els.brush.hidden = true;
     if (state.barrierPointerId === e.pointerId) {
       cancelActiveBarrier();
       renderCanvas();
@@ -2165,12 +1835,6 @@ function bindEvents() {
     didDrag = false;
   });
   els.canvas.addEventListener("contextmenu", (e) => e.preventDefault());
-  els.canvas.addEventListener("pointerleave", () => {
-    if (state.hoverRid !== -1) {
-      state.hoverRid = -1;
-      renderCanvas();
-    }
-  });
   els.stage.addEventListener(
     "wheel",
     (e) => {
@@ -2187,27 +1851,26 @@ function bindEvents() {
   window.addEventListener("dragenter", (e) => {
     e.preventDefault();
     dragDepth++;
-    els.dropVeil.hidden = false;
+    els.stage.classList.add("dragging");
+    message("Drop frames");
   });
   window.addEventListener("dragover", (e) => e.preventDefault());
   window.addEventListener("dragleave", () => {
     dragDepth = Math.max(0, dragDepth - 1);
-    if (dragDepth === 0) els.dropVeil.hidden = true;
+    if (dragDepth === 0) { els.stage.classList.remove("dragging"); message(""); }
   });
   window.addEventListener("drop", (e) => {
     e.preventDefault();
     dragDepth = 0;
-    els.dropVeil.hidden = true;
+    els.stage.classList.remove("dragging");
+    message("");
     if (e.dataTransfer?.files?.length) void loadUploadedFiles(e.dataTransfer.files);
   });
 
   window.addEventListener("keydown", (e) => {
+    if (e.defaultPrevented) return;
     if (e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement) {
-      if (e.key === "Escape") {
-        closeMenus(true);
-        return;
-      }
-      if (e.target === els.styleColorInput && (e.metaKey || e.ctrlKey)) {
+      if (e.target.id === "styleColorInput" && (e.metaKey || e.ctrlKey)) {
         const k = e.key.toLowerCase();
         if (k === "z" && e.shiftKey) { e.preventDefault(); doRedo(); return; }
         if (k === "y") { e.preventDefault(); doRedo(); return; }
@@ -2215,17 +1878,24 @@ function bindEvents() {
       }
       return;
     }
+    if (els.framesStrip.contains(e.target) && ["Home", "End"].includes(e.key)) {
+      e.preventDefault();
+      stopPlayback();
+      setFrame(e.key === "Home" ? 0 : -1);
+      return;
+    }
     if (e.key === "Escape") {
-      closeMenus(true);
+      cancelActiveBarrier();
+      renderCanvas();
     } else if (e.key === " ") {
       e.preventDefault();
       togglePlayback();
     } else if (e.key === "ArrowLeft" || e.key === ",") {
-      if (e.target === els.lightPuck) return;
+      e.preventDefault();
       stopPlayback();
       setFrame(state.currentFrame - 1);
     } else if (e.key === "ArrowRight" || e.key === ".") {
-      if (e.target === els.lightPuck) return;
+      e.preventDefault();
       stopPlayback();
       setFrame(state.currentFrame + 1);
     } else if (e.key.toLowerCase() === "b") {
@@ -2326,13 +1996,6 @@ async function boot() {
   const manifest = await resp.json();
   state.demos = manifest.demos;
 
-  els.demoSelect.textContent = "";
-  for (const d of state.demos) {
-    const opt = document.createElement("option");
-    opt.value = d.id;
-    opt.textContent = d.title;
-    els.demoSelect.appendChild(opt);
-  }
   if (state.demos.length > 0) {
     await loadDemo(state.demos[0]);
   }
@@ -2340,5 +2003,5 @@ async function boot() {
 
 boot().catch((err) => {
   console.error(err);
-  showToast(String(err.message || err), 5000);
+  message(String(err.message || err));
 });

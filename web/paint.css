@@ -1,0 +1,161 @@
+#paletteRow {
+  -webkit-tap-highlight-color: transparent;
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(11.1%, 1fr);
+  overflow-x: auto;
+  overflow-y: hidden;
+  overscroll-behavior-x: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--ink-2) transparent;
+}
+.paint-slot {
+  position: relative;
+  height: 126px;
+  flex: 1 0 auto;
+}
+.paint-pot {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  width: 100%;
+  background: none;
+  border: 0;
+  padding: 2px 0 0;
+  cursor: pointer;
+}
+.paint-pot .dy {
+  min-height: 0;
+  height: 21px;
+  padding: 0 7px;
+  font: 700 11.5px/1 JO, sans-serif;
+  letter-spacing: .14em;
+  transition: transform 90ms;
+  pointer-events: none;
+}
+.paint-slot:nth-child(n+8) .dy { letter-spacing: .1em; }
+.paint-pot:active .dy { transform: translateY(1px); }
+.paint-jar { width: 76px; height: 76px; overflow: visible; }
+.paint-pot:not([aria-pressed="true"]) .pot-brush { display: none; }
+#styleColorLabel {
+  position: absolute;
+  bottom: 5px;
+  left: 5%;
+  width: 90%;
+  height: 44px;
+  display: flex;
+  justify-content: center;
+  align-items: flex-end;
+  font: 600 12px/20px JO, sans-serif;
+  letter-spacing: .08em;
+  color: var(--ink);
+}
+#styleColorLabel[hidden] { display: none; }
+#styleColorLabel:focus-within { outline: 2px solid var(--ink); outline-offset: 1px; }
+#styleColorLabel:hover span { text-decoration: underline; text-underline-offset: 2px; }
+#styleColorInput {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  cursor: pointer;
+}
+.paint-gauge, #lightPuck {
+  position: relative;
+  user-select: none;
+  touch-action: none;
+  cursor: grab;
+  -webkit-tap-highlight-color: transparent;
+}
+.paint-gauge:active, #lightPuck:active { cursor: grabbing; }
+.paint-gauge:focus-visible, #lightPuck:focus-visible, .paint-pot:focus-visible {
+  outline: 2px dashed var(--ink);
+  outline-offset: -2px;
+}
+.paint-gauge { min-width: 0; height: 54px; }
+.gauge-caption {
+  display: flex;
+  justify-content: space-between;
+  text-transform: uppercase;
+  font: 700 13px/15px JO, sans-serif;
+  letter-spacing: .12em;
+}
+.gauge-caption span:last-child { font-weight: 600; letter-spacing: .07em; }
+.paint-track {
+  position: relative;
+  margin-top: 6px;
+  height: 22px;
+  border-radius: 4px;
+  background: white;
+  box-shadow: 0 0 0 1px #283c3c40;
+}
+.paint-samples {
+  position: absolute;
+  inset: 0 12px;
+  display: grid;
+  grid-template-columns: repeat(11, 10%);
+  justify-items: center;
+  align-items: center;
+}
+.paint-samples > svg {
+  position: relative;
+  left: -50%;
+  width: 90%;
+  max-width: 12px;
+  height: 14px;
+}
+[data-kind=gap] .paint-samples > svg { max-width: 24px; height: 16px; }
+[data-kind=depth] .paint-samples > svg { max-width: 14px; }
+.paint-window {
+  position: absolute;
+  top: -4px;
+  width: 30px;
+  height: 30px;
+  transform: translateX(-50%);
+  border: 2.4px solid var(--ink);
+  border-radius: 5px;
+  background: linear-gradient(135deg,#ffffff5c 10%,#ffffff16 60%,#ffffff3d);
+  box-shadow: 0 1px 2px #1e32282b;
+}
+.paint-window::after {
+  content: "";
+  position: absolute;
+  width: 8px;
+  height: 2px;
+  left: 2px;
+  top: 3px;
+  border-radius: 1px;
+  transform: rotate(-34deg);
+  background: #ffffffe6;
+}
+#lightPuck { width: 124px; height: 148px; }
+#lightPuck svg { position: relative; width: 100%; height: 100%; overflow: visible; }
+#lightPuck text { font: 600 13px JO, sans-serif; letter-spacing: .08em; }
+#lightPuck canvas {
+  position: absolute;
+  top: 25px;
+  left: 25px;
+  width: 74px;
+  height: 74px;
+  border-radius: 50%;
+  box-shadow: 3px 5px 0 #1e32282b;
+}
+@media (min-width:981px) {
+  #paletteRow:has(.paint-slot:nth-child(10)) { display: flex; gap: 4px; }
+}
+@media (max-width:980px) {
+  #paletteRow {
+    grid-template-columns: repeat(3,minmax(0,1fr));
+    grid-auto-flow: row;
+    overflow: visible;
+  }
+  .paint-slot { height: 90px; }
+  .paint-pot { padding-top: 0; }
+  .paint-jar { width: 72px; height: 72px; margin: -3px 0 -5px; }
+  .paint-slot:has(#styleColorLabel:not([hidden])) .paint-jar { margin: -8px 0 -7px; }
+  .paint-pot .dy { height: 18px; font-size: 10.5px; }
+  #styleColorLabel { bottom: 0; }
+  #styleColorHex { font-size: 11px; line-height: 15px; }
+  .gauge-caption { font-size: 12px; }
+}

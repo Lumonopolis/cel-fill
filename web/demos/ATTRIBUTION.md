@@ -12,4 +12,5 @@ All built-in Studio animation demos in `web/demos/` are derived from authentic h
 - **Canonical Source Repository:** https://gitlab.com/OpenSourceAnimation/ochy-bala-ep01
 - **License Deed:** https://creativecommons.org/licenses/by/4.0/
 - **Excluded trademarks:** No logos or trademarks excluded by the upstream `LICENSE` file are included in `cel-fill`.
-- **Code License:** All `cel-fill` source code (`python/`, `packages/`, `web/*.{html,css,js}`, `plugins/`) remains MIT-licensed (`LICENSE`); the `CC-BY 4.0` license applies specifically to the sample line-art image sheets in `web/demos/*_sheet.png` and Studio showcase screenshots in `docs/assets/*.png`.
+- **Code License:** All `cel-fill` source code (`python/`, `packages/`, `web/*.{html,css,js}`, `plugins/`) remains MIT-licensed (`LICENSE`); the `CC-BY 4.0` license applies specifically to the sample line-art image sheets in `web/demos/*_sheet.png` and Studio showcase images and film in `docs/assets/`.
+- **Film adaptation** The walkthrough recolors and shades the 12 drawings from scene 014. For the seal demonstration, the renderer removes 26 px of the tunic edge on the first drawing before loading the sequence into the Studio.

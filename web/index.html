@@ -1,246 +1,111 @@
 <!doctype html>
 <html lang="en">
 <head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-  <title>cel-fill</title>
-  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='5' fill='%23111319'/%3E%3Cpath d='M4 17.5 11.2 4.8a1 1 0 0 1 1.74 0L20 17.5a1 1 0 0 1-.87 1.5H4.87A1 1 0 0 1 4 17.5Z' stroke='%23edf0f7' stroke-width='2' fill='%233b82f6' fill-opacity='0.45'/%3E%3Ccircle cx='12' cy='14' r='2.2' fill='%23edf0f7'/%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="./styles.css" />
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#b4ccbe">
+  <title>cel-fill · Ink and paint</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Ccircle cx='12' cy='12' r='11' fill='%23b4ccbe'/%3E%3Ccircle cx='12' cy='12' r='8' fill='%23d8342a'/%3E%3Cpath d='M6 11Q7 6 12 6' fill='none' stroke='white' stroke-width='2'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="./styles.css">
+  <link rel="stylesheet" href="./paint.css">
 </head>
 <body>
-  <div class="app" id="app">
-    <header class="topbar" role="toolbar" aria-label="Studio controls">
-      <div class="bar-group bar-left">
-        <span class="brand" aria-label="cel-fill">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-            <path d="M4 17.5 11.2 4.8a1 1 0 0 1 1.74 0L20 17.5a1 1 0 0 1-.87 1.5H4.87A1 1 0 0 1 4 17.5Z" stroke="currentColor" stroke-width="2" fill="#3b82f6" fill-opacity="0.28"/>
-            <circle cx="12" cy="14" r="2.2" fill="currentColor"/>
-          </svg>
-          <span class="brand-name">cel-fill</span>
-        </span>
-
-        <select id="demoSelect" class="ctrl select" aria-label="Sample animation"></select>
-
-        <button id="openBtn" class="ctrl btn desktop-only" type="button" title="Open PNG frame sequence">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
-            <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/>
-          </svg>
-          <span class="lbl">Open</span>
-        </button>
-        <input id="fileInput" type="file" accept="image/png,image/webp,image/jpeg" multiple hidden />
-      </div>
-
-      <div class="bar-group bar-center desktop-only">
-        <div class="tool-seg" role="radiogroup" aria-label="Canvas tool">
-          <button id="toolPaintBtn" class="seg-btn" type="button" role="radio" aria-checked="true" title="Paint bucket (P)">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
-              <path d="m19 11-8-8-8.6 8.6a2 2 0 0 0 0 2.8l5.2 5.2c.8.8 2 .8 2.8 0L19 11Z"/>
-              <path d="m5 2 5 5M2 13h15M22 20a2 2 0 1 1-4 0c0-1.6 1.7-2.4 2-4 .3 1.6 2 2.4 2 4Z"/>
-            </svg>
-            <span>Paint</span>
-          </button>
-          <button id="toolBarrierBtn" class="seg-btn" type="button" role="radio" aria-checked="false" title="Invisible gap-barrier pen (B)">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
-              <path d="M4 19 19 4" stroke-dasharray="3 2.5"/><path d="M15 3h6v6"/>
-            </svg>
-            <span>Barrier</span>
-          </button>
-        </div>
-
-        <button id="clearBarriersBtn" class="ctrl btn barrier-clear-btn" type="button" hidden title="Clear barrier strokes on this frame">
-          <span>Clear</span>
-        </button>
-
-        <label class="slider-ctrl" title="Gap-closing radius in pixels">
-          <span class="slider-lbl">Gap</span>
-          <input id="gapSlider" type="range" min="2" max="16" step="1" value="8" aria-label="Gap closing radius" />
-          <span id="gapVal" class="mono-val">8px</span>
-        </label>
-
-        <button id="onionBtn" class="ctrl btn toggle" type="button" aria-pressed="false" title="Toggle dual onion skin (O)">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
-            <circle cx="9.5" cy="12" r="5.5"/><circle cx="14.5" cy="12" r="5.5" stroke-dasharray="3 2"/>
-          </svg>
-          <span class="lbl">Onion</span>
-        </button>
-
-        <button id="bgBtn" class="ctrl btn toggle" type="button" aria-pressed="false" title="Toggle transparent checkerboard">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
-            <rect x="4" y="4" width="16" height="16" rx="2"/><path d="M12 4v16M4 12h16"/>
-          </svg>
-          <span class="lbl">Alpha</span>
-        </button>
-      </div>
-
-      <div class="bar-group bar-right">
-        <button id="toolToggleMobile" class="ctrl btn icon-btn toggle mobile-only" type="button" aria-pressed="false" aria-label="Toggle invisible barrier pen" title="Invisible barrier pen (B)">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
-            <path d="M4 19 19 4" stroke-dasharray="3 2.5"/><path d="M15 3h6v6"/>
-          </svg>
-        </button>
-
-        <div class="menu-wrap">
-          <button id="shadowBtn" class="ctrl btn toggle" type="button" aria-pressed="false" aria-haspopup="dialog" aria-expanded="false" title="Auto cel shadows & light direction (S)">
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
-              <circle cx="12" cy="12" r="8"/><path d="M12 4a8 8 0 0 1 0 16Z" fill="currentColor"/>
-            </svg>
-            <span class="lbl">Shadow</span>
-          </button>
-          <div id="shadowMenu" class="popover shadow-popover align-right" role="dialog" aria-label="Cel shadow controls" hidden>
-            <div class="shadow-head">
-              <span class="shadow-title">Cel Shadows</span>
-              <button id="shadowEnabledBtn" class="ctrl btn toggle mini-toggle" type="button" aria-pressed="false">Off</button>
-            </div>
-            <div class="light-puck-wrap">
-              <canvas id="lightPuck" class="light-puck" width="116" height="116" tabindex="0" role="slider" aria-label="Light direction angle" aria-valuemin="-180" aria-valuemax="180" aria-valuenow="-135" aria-valuetext="-135°"></canvas>
-              <span id="lightAngleVal" class="mono-val light-angle">-135°</span>
-            </div>
-            <label class="pop-row shadow-row">
-              <span>Width</span>
-              <input id="shadowWidthSlider" type="range" min="4" max="28" step="1" value="12" aria-label="Shadow band width" />
-              <span id="shadowWidthVal" class="mono-val">12px</span>
-            </label>
-            <label class="pop-row shadow-row">
-              <span>Depth</span>
-              <input id="shadowOpacitySlider" type="range" min="15" max="75" step="1" value="42" aria-label="Shadow multiply depth" />
-              <span id="shadowOpacityVal" class="mono-val">42%</span>
-            </label>
-            <div class="tint-row" role="radiogroup" aria-label="Shadow tint">
-              <button class="tint-btn" type="button" role="radio" aria-checked="true" data-shadow-tint="#584c7a">
-                <span class="tint-dot" style="background:#584c7a"></span><span>Cool</span>
-              </button>
-              <button class="tint-btn" type="button" role="radio" aria-checked="false" data-shadow-tint="#7a4a44">
-                <span class="tint-dot" style="background:#7a4a44"></span><span>Warm</span>
-              </button>
-              <button class="tint-btn" type="button" role="radio" aria-checked="false" data-shadow-tint="#485060">
-                <span class="tint-dot" style="background:#485060"></span><span>Slate</span>
-              </button>
-            </div>
-          </div>
-        </div>
-
-        <button id="confBtn" class="ctrl btn toggle" type="button" aria-pressed="false" title="Toggle confidence heatmap (C)">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
-            <path d="M12 3 2.8 19a1 1 0 0 0 .87 1.5h16.66a1 1 0 0 0 .87-1.5L12 3Z"/><path d="M12 9v4M12 16.5h.01"/>
-          </svg>
-          <span class="lbl">Conf</span>
-        </button>
-
-        <button id="jumpConfBtn" class="ctrl btn warn-btn" type="button" hidden title="Jump to next uncertain frame">
-          <span id="jumpConfText">Check</span>
-        </button>
-
-        <button id="undoBtn" class="ctrl btn icon-btn desktop-only" type="button" disabled aria-label="Undo" title="Undo (Cmd/Ctrl+Z)">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
-            <path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/>
-          </svg>
-        </button>
-
-        <button id="redoBtn" class="ctrl btn icon-btn desktop-only" type="button" disabled aria-label="Redo" title="Redo (Cmd/Ctrl+Shift+Z)">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
-            <path d="m15 14 5-5-5-5"/><path d="M20 9H9.5a5.5 5.5 0 0 0 0 11H13"/>
-          </svg>
-        </button>
-
-        <button id="resetBtn" class="ctrl btn icon-btn desktop-only" type="button" aria-label="Clear all edits" title="Clear all edits">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
-            <path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/>
-          </svg>
-        </button>
-
-        <div class="menu-wrap">
-          <button id="moreBtn" class="ctrl btn icon-btn mobile-only" type="button" aria-haspopup="dialog" aria-expanded="false" aria-label="More tools">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-              <circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/>
-            </svg>
-          </button>
-          <div id="moreMenu" class="popover" role="dialog" aria-label="More tools" hidden>
-            <button id="openBtnMobile" class="pop-item" type="button">Open PNG sequence…</button>
-            <label class="pop-row">
-              <span>Gap</span>
-              <input id="gapSliderMobile" type="range" min="2" max="16" step="1" value="8" aria-label="Gap closing radius" />
-              <span id="gapValMobile" class="mono-val">8px</span>
-            </label>
-            <button id="clearBarriersBtnMobile" class="pop-item" type="button" hidden>Clear frame barriers</button>
-            <button id="onionBtnMobile" class="pop-item" type="button" role="checkbox" aria-checked="false">Onion skin (prev/next)</button>
-            <button id="bgBtnMobile" class="pop-item" type="button" role="checkbox" aria-checked="false">Checkerboard bg</button>
-            <button id="undoBtnMobile" class="pop-item" type="button">Undo</button>
-            <button id="redoBtnMobile" class="pop-item" type="button">Redo</button>
-            <button id="resetBtnMobile" class="pop-item" type="button">Clear all edits</button>
-          </div>
-        </div>
-
-        <div class="menu-wrap">
-          <button id="exportBtn" class="ctrl btn primary" type="button" aria-haspopup="menu" aria-expanded="false">
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
-              <path d="M12 3v12m0 0 4-4m-4 4-4-4"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/>
-            </svg>
-            <span class="lbl">Export</span>
-          </button>
-          <div id="exportMenu" class="popover align-right" role="menu" hidden>
-            <button class="pop-item" type="button" role="menuitem" data-export="psd">Layered Frame (.psd — CSP / PS)</button>
-            <button class="pop-item" type="button" role="menuitem" data-export="psd-zip">Layered Sequence (.psd .zip)</button>
-            <button class="pop-item" type="button" role="menuitem" data-export="flat-zip">Flat PNGs (transparent, .zip)</button>
-            <button class="pop-item" type="button" role="menuitem" data-export="mattes-zip">Color Mattes (.zip)</button>
-            <button class="pop-item" type="button" role="menuitem" data-export="ora">Layered Frame (.ora)</button>
-            <button class="pop-item" type="button" role="menuitem" data-export="spritesheet-zip">Spritesheet + JSON (.zip)</button>
-          </div>
-        </div>
-      </div>
+  <main class="desk" id="desk">
+    <header id="top" class="row">
+      <h1 aria-label="cel-fill">cel<span>·</span>fill</h1>
+      <nav id="scenes" aria-label="Demo shots">
+        <button class="dy" data-demo="ochy">Ochy-Bala</button>
+        <button class="dy" data-demo="bull">Bull</button>
+        <button class="dy" data-demo="morph">Morph</button>
+        <button class="dy" data-demo="warrior">Warrior</button>
+      </nav>
+      <button class="dy" id="openBtn">Load frames</button>
+      <input type="file" id="fileInput" accept="image/*" multiple hidden>
     </header>
-
-    <main class="stage" id="stage">
-      <div class="canvas-viewport" id="canvasViewport">
-        <div class="canvas-frame" id="canvasFrame">
-          <canvas id="celCanvas" aria-label="Cel animation canvas"></canvas>
+    <section id="stage" aria-label="Registration board">
+      <div id="gate">
+        <div id="canvasFrame" class="cel">
+          <canvas id="celCanvas" width="768" height="480" aria-label="Paint a region or draw a seal. Alt-click to sample a color."></canvas>
+          <span id="frameNumber" class="mk"></span>
+        </div>
+        <div id="brush" hidden></div>
+      </div>
+      <div id="caption">
+        <a class="sub" id="artCredit" rel="noopener noreferrer" target="_blank" hidden></a>
+        <span class="sub" id="filename" hidden></span>
+        <output id="message" aria-live="polite"></output>
+        <div id="zoom" class="row">
+          <button class="dy" id="zoomOutBtn" aria-label="Zoom out">−</button>
+          <button class="dy" id="zoomResetBtn" aria-label="Reset zoom">100%</button>
+          <button class="dy" id="zoomInBtn" aria-label="Zoom in">+</button>
         </div>
       </div>
-      <a id="artCredit" class="art-credit" target="_blank" rel="noopener noreferrer" hidden></a>
-      <div class="zoom-hud" aria-label="Zoom controls">
-        <button id="zoomOutBtn" class="zoom-btn" type="button" aria-label="Zoom out" title="Zoom out (-)">−</button>
-        <button id="zoomResetBtn" class="zoom-btn zoom-val" type="button" aria-label="Reset zoom" title="Fit view">100%</button>
-        <button id="zoomInBtn" class="zoom-btn" type="button" aria-label="Zoom in" title="Zoom in (+)">+</button>
+    </section>
+    <section id="timeline" aria-label="Frame cels">
+      <div id="transport" class="row">
+        <button class="dy" id="prevBtn" aria-label="Previous frame">◀</button>
+        <button class="dy" id="playBtn" aria-label="Play" aria-pressed="false">▶</button>
+        <button class="dy" id="nextBtn" aria-label="Next frame">▶|</button>
+        <button class="dy" id="fpsBtn">12 fps</button>
       </div>
-      <div class="drop-veil" id="dropVeil" hidden>Drop PNG sequence</div>
-      <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
-    </main>
-
-    <footer class="dock" aria-label="Palette and timeline">
-      <div class="palette-wrap">
-        <div class="style-edit-group" role="group" aria-label="Linked style palette editor">
-          <label class="ctrl style-color-pill" id="styleColorLabel" title="Edit active style swatch across all frames">
-            <input id="styleColorInput" class="style-color-input" type="color" value="#f4bc9c" aria-label="Edit linked Skin color (#f4bc9c) across all frames" />
-            <span class="style-color-dot" id="styleColorDot" aria-hidden="true"></span>
-            <span class="style-color-hex" id="styleColorHex">#f4bc9c</span>
-          </label>
-          <button id="resetPaletteBtn" class="ctrl btn icon-btn" type="button" hidden aria-label="Reset linked palette colors" title="Reset linked palette to original colors">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
-              <circle cx="12" cy="12" r="9"/><path d="M9 12a3 3 0 1 1 1 2.2"/><path d="M9 9v3h3"/>
-            </svg>
-          </button>
+      <div id="triage" class="row">
+        <h2>Cels</h2>
+        <button id="jumpConfBtn" class="dy on" hidden><span id="jumpConfText"></span><span>To check ▸</span></button>
+      </div>
+      <div id="framesStrip" role="tablist" aria-label="Select frame"></div>
+    </section>
+    <section id="paletteRow" aria-label="Paint pots"></section>
+    <input type="color" id="newColor" value="#d8342a" hidden>
+    <aside id="sheet" aria-label="Ink and paint">
+      <section id="tools">
+        <h2>Tools</h2>
+        <div id="history" class="row">
+          <button class="dy" id="undoBtn" disabled>Undo</button>
+          <button class="dy" id="redoBtn" disabled>Redo</button>
+          <button class="dy" id="resetBtn" title="Clear paint and seals">Reset</button>
         </div>
-        <div class="palette-row" id="paletteRow" role="radiogroup" aria-label="Color swatches"></div>
-      </div>
-
-      <div class="timeline-row">
-        <div class="transport">
-          <button id="prevBtn" class="ctrl btn icon-btn" type="button" aria-label="Previous frame" title="Previous frame (←)">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M15.4 5.4 8.8 12l6.6 6.6-1.4 1.4-8-8 8-8 1.4 1.4Z"/></svg>
-          </button>
-          <button id="playBtn" class="ctrl btn icon-btn" type="button" aria-label="Play" title="Play / Pause (Space)">
-            <svg id="playIcon" width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M7 5v14l12-7-12-7Z"/></svg>
-          </button>
-          <button id="nextBtn" class="ctrl btn icon-btn" type="button" aria-label="Next frame" title="Next frame (→)">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8.6 18.6 15.2 12 8.6 5.4 10 4l8 8-8 8-1.4-1.4Z"/></svg>
-          </button>
-          <button id="fpsBtn" class="ctrl btn mono-btn" type="button" title="Toggle 12 / 24 fps playback">12fps</button>
+        <div id="modes" class="row" role="radiogroup" aria-label="Tool">
+          <button class="dy" id="toolPaintBtn" role="radio" aria-checked="true" title="Paint (P)">Paint</button>
+          <button class="dy" id="toolBarrierBtn" role="radio" aria-checked="false" title="Seal a gap (B)">Seal</button>
+          <button class="dy" id="clearBarriersBtn" hidden>Clear seals</button>
         </div>
-
-        <div class="frames-strip" id="framesStrip" role="tablist" aria-label="Animation frames"></div>
-      </div>
-    </footer>
-  </div>
-
+        <div id="gapSlider"></div>
+        <div id="views" class="row">
+          <button class="dy" id="onionBtn" aria-pressed="false" title="Show adjacent drawings (O)">Onion</button>
+          <button class="dy" id="confBtn" aria-pressed="false" title="Check uncertain regions (C)">Check</button>
+          <button class="dy" id="bgBtn" aria-pressed="false" title="Black backing">Velvet</button>
+        </div>
+        <button id="resetPaletteBtn" class="dy" hidden>Reset colors</button>
+      </section>
+      <section id="shadow" class="sec">
+        <div class="row">
+          <h2>Shadow</h2>
+          <button class="dy" id="shadowEnabledBtn" aria-pressed="false">On</button>
+          <button class="dy" id="shadowOffBtn" aria-pressed="true">Off</button>
+        </div>
+        <div id="lighting">
+          <div id="lightPuck"></div>
+          <div id="shadowWidthSlider"></div>
+          <div id="shadowOpacitySlider"></div>
+        </div>
+        <div class="row" id="tints" role="radiogroup" aria-label="Shadow tint">
+          <button class="dy" role="radio" data-shadow-tint="#584c7a"><i style="background:#584c7a"></i>Cool</button>
+          <button class="dy" role="radio" data-shadow-tint="#7a4a44"><i style="background:#7a4a44"></i>Warm</button>
+          <button class="dy" role="radio" data-shadow-tint="#485060"><i style="background:#485060"></i>Slate</button>
+        </div>
+      </section>
+      <section id="ship" class="sec">
+        <div class="row"><h2>Ship</h2><span id="dimensions" class="sub"></span></div>
+        <div class="record">Shipped <output id="shipped" aria-live="polite"></output></div>
+        <button data-export="psd-zip">Layered PSD · sequence</button>
+        <button data-export="psd">Layered PSD · this frame</button>
+        <button data-export="flat-zip">Flat PNG · zip</button>
+        <button data-export="mattes-zip">Mattes · zip</button>
+        <button data-export="ora">OpenRaster · ORA</button>
+        <button data-export="spritesheet-zip">Spritesheet · zip</button>
+      </section>
+    </aside>
+  </main>
   <script type="module" src="./app.js"></script>
 </body>
 </html>
