@@ -7,10 +7,8 @@ Zero-dependency TypeScript + freestanding `33.4 KiB` WebAssembly kernel for 2D c
 
 ## Install
 
-Download `cel-fill-core-0.3.0.tgz` from [GitHub Releases](https://github.com/Lumonopolis/cel-fill/releases):
-
 ```bash
-npm install ./cel-fill-core-0.3.0.tgz
+npm install cel-fill-core
 ```
 
 ## Quickstart

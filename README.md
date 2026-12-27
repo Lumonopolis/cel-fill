@@ -39,10 +39,10 @@ Open the [Browser Studio](https://lumonopolis.github.io/cel-fill/) (or serve `we
 
 ## Quickstart
 
-Requires Python `>= 3.10` and a C99 compiler (`cc`, `clang`, or `gcc`) on first native use. Download `cel_fill-0.3.0-py3-none-any.whl` from [GitHub Releases](https://github.com/Lumonopolis/cel-fill/releases) or install from a local checkout:
+Requires Python `>= 3.10` and a C99 compiler (`cc`, `clang`, or `gcc`) on first native use:
 
 ```bash
-pip install ./cel_fill-0.3.0-py3-none-any.whl   # or from a checkout: pip install -e .
+pip install cel-fill
 cel-fill path/to/frames/ --seed keyframe0_flat.png --out shot_psd.zip --format psd-zip --cel-shadow
 # Formats: psd, psd-zip, png-zip, mattes, ora, spritesheet
 ```
@@ -59,7 +59,7 @@ psd_bytes = export_layered_psd(
 ```
 
 ```ts
-// Download cel-fill-core-0.3.0.tgz from GitHub Releases: npm install ./cel-fill-core-0.3.0.tgz
+// npm install cel-fill-core
 import { initWasm, analyzeShot, propagateLabels, exportLayeredPsd } from "cel-fill-core";
 
 await initWasm(); // 33.4 KiB WASM kernel; omit for identical pure-TS fallback
