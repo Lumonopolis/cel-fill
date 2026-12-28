@@ -4,5 +4,5 @@ ServiceTypes=Krita/PythonPlugin
 X-KDE-Library=krita_cel_fill
 X-Python-2-Compatible=false
 X-Krita-Manual=README.md
-Name=Cel Fill Propagator
-Comment=Deterministic gap-closing cross-frame flat color propagation (zero ML)
+Name=Cel Fill Studio
+Comment=Zero-pip deterministic cross-frame flat color & kage-sen shadow-line propagator for Krita 5.2+

@@ -1,0 +1,16 @@
+schema_version = "1.0.0"
+id = "cel_fill_gp"
+version = "0.4.0"
+name = "Cel Fill — Grease Pencil v3 Propagator"
+tagline = "Cross-frame gap-closing flatting & kage-sen for Grease Pencil"
+maintainer = "Lumonopolis"
+type = "add-on"
+website = "https://github.com/Lumonopolis/cel-fill"
+
+blender_version_min = "4.3.0"
+
+license = [
+  "SPDX:MIT",
+]
+
+tags = ["Animation", "Grease Pencil"]

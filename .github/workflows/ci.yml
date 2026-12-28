@@ -39,8 +39,10 @@ jobs:
         run: |
           python -m pip install --upgrade pip build
           python -m pip install -e ".[dev]"
-      - name: Run 3-way parity, exporter, CLI, and Krita plugin tests
-        run: pytest -s tests/test_cel_fill.py tests/test_exporters_and_krita.py
+      - name: Run 5-way parity, exporter, CLI, kage-sen, Krita and Blender plugin tests
+        run: |
+          python3 scripts/build_plugins.py
+          pytest -s tests/test_cel_fill.py tests/test_exporters_and_krita.py tests/test_v04_plugins_and_kage_sen.py
       - name: Build sdist + wheel and smoke-test isolated wheel install
         run: |
           python -m build --outdir dist

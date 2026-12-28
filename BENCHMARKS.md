@@ -55,9 +55,9 @@ Targets (`≥0.88` FG Acc, `≥0.82` 1-KF Macro-IoU, `≥+10 pts` vs FlowMV on o
 - Full 24f 1080p combined stress (`13`): **`+40.5 pts`** over FlowMV (`0.855` vs `0.450`).
 - Two crossing characters (`12`): **`+22.1 pts`** over FlowMV (`0.890` vs `0.669`), zero identity swap on exit.
 
-## 3. 3-Way Parity (Python/C99 ↔ 33 KB WASM ↔ Pure-TS) & Speed
+## 3. 3-Way Parity (Python/C99 ↔ 37 KB WASM ↔ Pure-TS) & Speed
 
-Verified by `pytest -s tests/test_cel_fill.py` comparing `python/cel_fill` (C99 `_accel.c`), `packages/cel-fill-core` with freestanding `33 KB` `cel_fill_accel.wasm`, and pure zero-dep TypeScript (`pixel.ts`) across `region_map`, 1-KF render, post-click ripple, Barrier-Pen single-frame updates, and 2.5D SDF cel shadows:
+Verified by `pytest -s tests/test_cel_fill.py` comparing `python/cel_fill` (C99 `_accel.c`), `packages/cel-fill-core` with freestanding `37 KB` `cel_fill_accel.wasm`, and pure zero-dep TypeScript (`pixel.ts`) across `region_map`, 1-KF render, post-click ripple, Barrier-Pen single-frame updates, and 2.5D SDF cel shadows:
 
 | Shot | Pixels Checked (×3 planes) | WASM Diffs | Pure-TS Diffs | Py/C99 (`an` / `rip`) | **WASM (`an` / `rip`)** | Pure-TS (`an` / `rip`) |
 |---|---:|---:|---:|---:|---:|---:|
@@ -105,3 +105,18 @@ All 9 generated contact sheets (`01_gap_closing_thin_geom_1080p.png` and `sheet_
 - **Crossing characters (`12`):** Zero character identity swap on crossing or exit; one minor transient shoe mislabel during mid-touch overlap.
 - **Combined 24f 1080p stress (`13`):** Zero pillar bleed (vs FlowMV turning the whole character solid brown); minor remaining error on the final exiting frame where the red scarf bleeds onto the right cape flap and hair color touches the clipped wrist, cleaned up by interactive clicks.
 - **Sketchy double-strokes (`07`) & scan grain (`10`):** Visually clean across all sampled frames.
+
+## 7. `v0.4.0` Anime `Kage-Sen` & Native Host Plugins (Tested on Krita 5.3 & Blender 5.2)
+
+Verified via `tests/test_v04_plugins_and_kage_sen.py` (`20/20` Python tests across the full suite) and `packages/cel-fill-core/tests/core.test.ts` (`9/9` TypeScript/WASM tests, with `tsconfig.tests.json` typechecking both `src/` and `tests/`), plus independent native host runs on **Krita 5.3.3** and **Blender 5.2.1 LTS**, CPU-only (`nice -n 10`):
+
+- **5-Way Bit-Exact `Kage-Sen`, Empty-Merge & Shadow Parity (`0` pixel diffs):** Red (highlight), Blue/Cyan (1st shadow), and Green (2nd deep shadow) subtractive separation (`cf_extract_kage_sen`) with channel-gated 2-ring AA fringe removal (`kage_mask_flags`), black T-junction preservation, high-luminance cyan barrier sealing, fraction-gated majority-vote `kage_border_channels`, half-up `deriveAnimeShadeHex`, 2-pass `auto_seed_kage_regions`, Key-0 empty-merge recovery (`relocked_bg` + Phase 3B `2.2×` area-ratio guard), and IEEE float32-matched pure-Python cel shadows (`_py_compute_cel_shadow`) match identically (`0` pixel diffs; max confidence diff `0.0000001` across 12 full-res frames) across all 5 backends: Python/C99, `43 KB` freestanding WASM (`0` imports), Pure TypeScript, Standalone C99 (`ctypes`), and Standalone Pure Python stdlib. Gate 1 13-shot mean Macro-IoU remains **`0.9477`**.
+- **Native Acceptance on *Ochy-Bala* `014` (Prepared, Closed Drawings — 12 Keys, Gap 8, Krita 5.3 & Blender 5.2):**
+  - **Untouched (Key-0-only seeds + barriers):** `11/12` keys pass (`>= 99.0%` base, `<= 0.20%` spill) in both apps; only drawing `012` falls below `99%` (`98.8400%` Krita 5.3 / `98.6780%` Blender 5.2; Key-0-only oracle ceiling `98.9882%`), and `Check` flags both unpainted braid pockets on `012`.
+  - **With one `Check`-prompted `#20222d` dab on `012` (`Lower only`, `Upper only`, or `Both`):** **`12/12` keys pass in all three corrected cases across both Krita 5.3 and Blender 5.2 (`72/72` corrected drawings passing)**. `Both` reaches `99.5312%` (Krita) / `99.3750%` (Blender) on `012`, worst spill across all keys is `0.1910%` / `0.1892%`, and keys `023–118` stay bit-identical to the untouched empty elbow reference (zero elbow flood).
+  - **`Check` single-region stepping & honest precision caveat:** Across all 52 `Check` steps (`8 / 7 / 6 / 5` per host), each press highlights exactly one distinct flagged region (exact Krita selection masks; Blender contour overlays `min IoU 0.936`, checked headless without a live GPU viewport). Solvable `>500 px` error recall is `100%` (excluding the Key-8 skirt where production paint departs from ink), while precision is `62.5%` (Krita) / `50.0%` (Blender) before edits and drops to `40%` / `20%` after fixing drawing `012` as true errors clear while 3–4 conservative flags remain. Do not make a blanket post-edit precision claim.
+  - **Host health & packaging:**
+    - **Krita 5.3 (`dist/krita-cel-fill-v0.4.0.zip`, `57.9 KB`):** Verified via Krita 5.3.3 `PluginImporter` and isolated live GUI runs; exits `0` on both window close and `File > Quit` with zero residual tile leaks or blue trace residue.
+    - **Blender 5.2 (`dist/blender-cel-fill-v0.4.0.zip`, `66.8 KB`):** Verified via Blender 5.2.1 LTS `--command extension validate`, `package_install_files`, automatic `768 -> 1200` `raster_long_edge` schema migration on saved files, `use_lights=False` color fidelity, and `520` opaque bottom-row (`y=1183`) pixels preserved at frame `000`.
+- **Non-Gating Open-Ink Stress Test (*Ochy-Bala* `007`, Unprepared Open Boundaries):** Six exposures (`8, 12, 16, 21, 25, 29`) seeded from Key 0 only with no barriers or mid-shot paint score **`20.4896%` pixel-weighted base** and **`1` spill pixel out of `1,719,016` (`0.000058%`)** because open/missing outlines leave regions unenclosed (failing safe without bleeding). Release claims stay strictly scoped to prepared, closed drawings with artist review.
+- **Known Limitations:** Empty-merge recovery restores empty air only when a merged region returns to its Key-0 empty shape (mid-shot air openings with no Key-0 counterpart are not auto-restored); Blender's `SpaceView3D` `Check` overlay was verified headless (`min IoU 0.936`), not in a live GPU viewport.

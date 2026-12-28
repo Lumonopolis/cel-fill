@@ -171,20 +171,83 @@ export function computeCelShadow(labels, width, height, opts = {}) {
     const backend = getActiveBackend(opts.backend ?? "auto");
     return backend.computeCelShadow(labels, width, height, opts.lightX ?? -0.70710678, opts.lightY ?? -0.70710678, opts.widthPx ?? 12.0, opts.softness ?? 0.15);
 }
-export function analyzeFrame(lineGray, width, height, opts = {}) {
-    if (width <= 0 || height <= 0) {
-        throw new RangeError(`analyzeFrame expects positive dimensions, got ${width}x${height}`);
-    }
-    if (lineGray.length !== width * height) {
-        throw new RangeError(`lineGray length (${lineGray.length}) does not match ${width}x${height}`);
-    }
-    const maxGapPx = opts.maxGapPx ?? 8;
-    const inkThreshold = opts.inkThreshold ?? 96;
-    const denoiseMode = opts.denoiseMode ?? 1;
-    const sliverMaxArea = opts.sliverMaxArea ?? 24;
+export function extractKageSen(rgba, width, height, opts = {}) {
     const backend = getActiveBackend(opts.backend ?? "auto");
-    const { inkAlpha, isInk } = backend.extractInk(lineGray, width, height, inkThreshold, denoiseMode);
-    const { regionMap, edtSqOut, nRegions } = backend.segmentFrame(isInk, inkAlpha, width, height, maxGapPx, sliverMaxArea, opts.barrierMask ?? null);
+    return backend.extractKageSen(rgba, width, height, opts.inkThreshold ?? 96, opts.chromaThresh ?? 42, opts.kageMaskFlags ?? 7);
+}
+function computeKageBorderChannels(regionMap, kageType, W, H) {
+    // [totalContacts, ch1Votes, ch2Votes, ch3Votes, kageContacts]
+    const stats = new Map();
+    const addEdge = (r0, r1, k0, k1) => {
+        const a = r0 < r1 ? r0 : r1;
+        const b = r0 < r1 ? r1 : r0;
+        const key = `${a},${b}`;
+        let v = stats.get(key);
+        if (!v) {
+            v = [0, 0, 0, 0, 0];
+            stats.set(key, v);
+        }
+        v[0]++;
+        if (k0 > 0 || k1 > 0) {
+            v[4]++;
+            if (k0 > 0)
+                v[k0]++;
+            if (k1 > 0 && k1 !== k0)
+                v[k1]++;
+        }
+    };
+    for (let y = 0; y < H; y++) {
+        const row = y * W;
+        for (let x = 0; x < W - 1; x++) {
+            const i = row + x;
+            const r0 = regionMap[i];
+            const r1 = regionMap[i + 1];
+            if (r0 !== r1 && r0 > 0 && r1 > 0) {
+                addEdge(r0, r1, kageType[i], kageType[i + 1]);
+            }
+        }
+    }
+    for (let y = 0; y < H - 1; y++) {
+        const row = y * W;
+        for (let x = 0; x < W; x++) {
+            const i = row + x;
+            const r0 = regionMap[i];
+            const r1 = regionMap[i + W];
+            if (r0 !== r1 && r0 > 0 && r1 > 0) {
+                addEdge(r0, r1, kageType[i], kageType[i + W]);
+            }
+        }
+    }
+    const out = new Map();
+    for (const [key, v] of stats) {
+        const tot = v[0];
+        const kc = v[4];
+        if (kc < 2 || (kc * 4 < tot && kc < 16))
+            continue;
+        let bestCh = 1;
+        let bestV = v[1];
+        if (v[2] > bestV) {
+            bestV = v[2];
+            bestCh = 2;
+        }
+        if (v[3] > bestV) {
+            bestV = v[3];
+            bestCh = 3;
+        }
+        if (bestV > 0) {
+            const sep = key.indexOf(",");
+            const a = key.slice(0, sep);
+            const b = key.slice(sep + 1);
+            out.set(key, bestCh);
+            out.set(`${b},${a}`, bestCh);
+        }
+    }
+    return out;
+}
+function finishFrameAnalysis(isInk, segAlpha, displayInkAlpha, width, height, opts, backend, kageMap = null) {
+    const maxGapPx = opts.maxGapPx ?? 8;
+    const sliverMaxArea = opts.sliverMaxArea ?? 24;
+    const { regionMap, edtSqOut, nRegions } = backend.segmentFrame(isInk, segAlpha, width, height, maxGapPx, sliverMaxArea, opts.barrierMask ?? null);
     const { area, sumX, sumY, bbox, perim, ragCounts } = backend.regionStatsAndRag(regionMap, width, height, nRegions);
     const adjLists = Array.from({ length: nRegions }, () => []);
     const nbMaps = Array.from({ length: nRegions }, () => new Map());
@@ -319,19 +382,73 @@ export function analyzeFrame(lineGray, width, height, opts = {}) {
             neighbors: nbMaps[r],
         });
     }
+    const openAreas = new Int32Array(nRegions);
+    const inkThr = opts.inkThreshold ?? 96;
+    const totalPx = width * height;
+    for (let i = 0; i < totalPx; i++) {
+        if (displayInkAlpha[i] < inkThr) {
+            const r = regionMap[i];
+            if (r >= 0 && r < nRegions)
+                openAreas[r]++;
+        }
+    }
     return {
         width,
         height,
         nRegions,
         regionMap,
-        inkAlpha,
+        inkAlpha: displayInkAlpha,
         edtSq: edtSqOut,
         fgBbox: [fgX0, fgY0, fgX1, fgY1],
         fgArea,
         nFgObjects: Math.max(1, majorObjs),
         objects,
         regions,
+        kageMap,
+        kageBorderChannels: kageMap ? computeKageBorderChannels(regionMap, kageMap, width, height) : new Map(),
+        openAreas,
     };
+}
+export function analyzeFrame(lineGray, width, height, opts = {}) {
+    if (width <= 0 || height <= 0) {
+        throw new RangeError(`analyzeFrame expects positive dimensions, got ${width}x${height}`);
+    }
+    if (lineGray.length !== width * height) {
+        throw new RangeError(`lineGray length (${lineGray.length}) does not match ${width}x${height}`);
+    }
+    const inkThreshold = opts.inkThreshold ?? 96;
+    const denoiseMode = opts.denoiseMode ?? 1;
+    const backend = getActiveBackend(opts.backend ?? "auto");
+    const { inkAlpha, isInk } = backend.extractInk(lineGray, width, height, inkThreshold, denoiseMode);
+    return finishFrameAnalysis(isInk, inkAlpha, inkAlpha, width, height, opts, backend, null);
+}
+export function analyzeFrameRgba(lineRgba, width, height, opts = {}) {
+    if (width <= 0 || height <= 0) {
+        throw new RangeError(`analyzeFrameRgba expects positive dimensions, got ${width}x${height}`);
+    }
+    if (lineRgba.length !== width * height * 4) {
+        throw new RangeError(`lineRgba length (${lineRgba.length}) does not match ${width}x${height}x4`);
+    }
+    const absorb = opts.absorbKageSen !== false;
+    if (!absorb) {
+        const N = width * height;
+        const gray = new Uint8Array(N);
+        for (let i = 0; i < N; i++) {
+            const a = lineRgba[i * 4 + 3];
+            const inv = 255 - a;
+            const r = ((lineRgba[i * 4] * a + 255 * inv + 127) / 255) | 0;
+            const g = ((lineRgba[i * 4 + 1] * a + 255 * inv + 127) / 255) | 0;
+            const b = ((lineRgba[i * 4 + 2] * a + 255 * inv + 127) / 255) | 0;
+            gray[i] = (77 * r + 150 * g + 29 * b + 128) >> 8;
+        }
+        return analyzeFrame(gray, width, height, opts);
+    }
+    const inkThreshold = opts.inkThreshold ?? 96;
+    const chromaThresh = opts.chromaThresh ?? 42;
+    const kageMaskFlags = opts.kageMaskFlags ?? 7;
+    const backend = getActiveBackend(opts.backend ?? "auto");
+    const { mainInkAlpha, wallAlpha, isWall, kageType } = backend.extractKageSen(lineRgba, width, height, inkThreshold, chromaThresh, kageMaskFlags);
+    return finishFrameAnalysis(isWall, wallAlpha, mainInkAlpha, width, height, opts, backend, kageType);
 }
 function buildPairTransitions(fa, fb, flowX, flowY, backend) {
     const na = fa.nRegions;
@@ -376,6 +493,36 @@ function buildPairTransitions(fa, fb, flowX, flowY, backend) {
     }
     const diag = Math.hypot(fa.width, fa.height);
     const edgesOut = Array.from({ length: na }, () => []);
+    const bgEdges = [];
+    const kbcB = fb.kageBorderChannels;
+    for (let s = 1; s < nb; s++) {
+        const bgOv = overlap[s];
+        if (bgOv < 8.0)
+            continue;
+        let hasKageB = false;
+        if (kbcB && kbcB.size > 0) {
+            for (const nbR of fb.regions[s].neighbors.keys()) {
+                if (kbcB.has(`${s},${nbR}`)) {
+                    hasKageB = true;
+                    break;
+                }
+            }
+        }
+        if (hasKageB)
+            continue;
+        const fgOv = colSums[s] > bgOv ? colSums[s] - bgOv : 0.0;
+        const rbS = Math.max(1.0, fb.regions[s].area * 0.25);
+        const denom = Math.max(rbS, bgOv + fgOv);
+        const bgFrac = bgOv / denom;
+        const fgFrac = fgOv / denom;
+        if (bgFrac >= 0.52 && fgFrac < 0.28) {
+            const sc = Math.min(0.92, 0.75 * bgFrac + 0.17);
+            bgEdges.push({ src: 0, dst: s, score: sc, iou: bgFrac, recallDst: bgFrac, isDisocclusion: false, recallSrc: bgFrac });
+        }
+    }
+    bgEdges.sort((a, b) => b.score - a.score);
+    edgesOut[0] = bgEdges;
+    const kbcA = fa.kageBorderChannels;
     for (let r = 1; r < na; r++) {
         const ra = fa.regions[r];
         const raS = Math.max(1.0, ra.area * 0.25);
@@ -416,7 +563,13 @@ function buildPairTransitions(fa, fb, flowX, flowY, backend) {
             const relDist = Math.hypot(ra.relX - rb.relX, ra.relY - rb.relY);
             const relSim = Math.exp(-relDist / 0.15);
             const depthSim = ra.depth === rb.depth ? 1.0 : Math.abs(ra.depth - rb.depth) === 1 ? 0.7 : 0.35;
-            const isDisocc = rMain > 0 && s !== rMain;
+            let isDisocc = rMain > 0 && s !== rMain;
+            if (isDisocc) {
+                const shrink = ra.area - fb.regions[rMain].area;
+                if (shrink >= 0.45 * rb.area && recallDst >= 0.80 && ov / rbS >= 0.78 && ov >= 16.0) {
+                    isDisocc = false;
+                }
+            }
             let splitBonus = 0.0;
             if (!isDisocc) {
                 if (recallDst > 0.58 &&
@@ -448,7 +601,29 @@ function buildPairTransitions(fa, fb, flowX, flowY, backend) {
                     score *= 0.08;
             }
             if (score >= 0.05) {
-                cand.push({ src: r, dst: s, score, iou, recallDst, isDisocclusion: isDisocc });
+                cand.push({ src: r, dst: s, score, iou, recallDst, isDisocclusion: isDisocc, recallSrc });
+            }
+        }
+        const bgOvR = overlap[base];
+        if (bgOvR >= 8.0) {
+            let hasKageA = false;
+            if (kbcA && kbcA.size > 0) {
+                for (const nbR of ra.neighbors.keys()) {
+                    if (kbcA.has(`${r},${nbR}`)) {
+                        hasKageA = true;
+                        break;
+                    }
+                }
+            }
+            if (!hasKageA) {
+                const fgOvR = rowSums[r] > bgOvR ? rowSums[r] - bgOvR : 0.0;
+                const denomR = Math.max(raS, bgOvR + fgOvR);
+                const bgFracR = bgOvR / denomR;
+                const fgFracR = fgOvR / denomR;
+                if (bgFracR >= 0.52 && fgFracR < 0.28) {
+                    const scR = Math.min(0.92, 0.75 * bgFracR + 0.17);
+                    cand.push({ src: r, dst: 0, score: scR, iou: bgFracR, recallDst: bgFracR, isDisocclusion: false, recallSrc: bgFracR });
+                }
             }
         }
         cand.sort((a, b) => b.score - a.score);
@@ -659,25 +834,41 @@ function computePairGraph(fa, fb, width, height, backend) {
     const bwdW = new Map();
     const fwdIou = new Map();
     const bwdIou = new Map();
+    const feDisocc = new Set();
+    const beDisocc = new Set();
+    for (let r = 0; r < fe.length; r++) {
+        for (const e of fe[r]) {
+            if (e.isDisocclusion)
+                feDisocc.add(`${r},${e.dst}`);
+        }
+    }
+    for (let s = 0; s < be.length; s++) {
+        for (const e of be[s]) {
+            if (e.isDisocclusion)
+                beDisocc.add(`${e.dst},${s}`);
+        }
+    }
     for (let r = 0; r < fe.length; r++) {
         for (const e of fe[r]) {
             const k = `${r},${e.dst}`;
             const covS = Math.min(1.0, Math.max(e.iou, e.recallDst) / 0.15);
+            const bDamp = beDisocc.has(k) ? 0.08 : 1.0;
             fwdW.set(k, (fwdW.get(k) ?? 0) + 0.55 * e.score * covS);
-            bwdW.set(k, (bwdW.get(k) ?? 0) + 0.55 * e.score);
+            bwdW.set(k, (bwdW.get(k) ?? 0) + 0.55 * e.score * bDamp);
             const curIou = Math.max(e.iou, e.isDisocclusion ? 0.0 : 0.65 * e.recallDst);
             fwdIou.set(k, Math.max(fwdIou.get(k) ?? 0, curIou * covS));
-            bwdIou.set(k, Math.max(bwdIou.get(k) ?? 0, curIou));
+            bwdIou.set(k, Math.max(bwdIou.get(k) ?? 0, curIou * bDamp));
         }
     }
     for (let s = 0; s < be.length; s++) {
         for (const e of be[s]) {
             const k = `${e.dst},${s}`;
             const covR = Math.min(1.0, Math.max(e.iou, e.recallDst) / 0.15);
-            fwdW.set(k, (fwdW.get(k) ?? 0) + 0.55 * e.score);
+            const fDamp = feDisocc.has(k) ? 0.08 : 1.0;
+            fwdW.set(k, (fwdW.get(k) ?? 0) + 0.55 * e.score * fDamp);
             bwdW.set(k, (bwdW.get(k) ?? 0) + 0.55 * e.score * covR);
             const curIou = Math.max(e.iou, e.isDisocclusion ? 0.0 : 0.65 * e.recallDst);
-            fwdIou.set(k, Math.max(fwdIou.get(k) ?? 0, curIou));
+            fwdIou.set(k, Math.max(fwdIou.get(k) ?? 0, curIou * fDamp));
             bwdIou.set(k, Math.max(bwdIou.get(k) ?? 0, curIou * covR));
         }
     }
@@ -747,7 +938,176 @@ export function analyzeShot(lineGrays, width, height, opts = {}) {
         sliverMaxArea,
     };
 }
-export function updateFrameInShot(cache, frameIdx, lineGray, opts = {}) {
+export function analyzeShotRgba(lineRgbas, width, height, opts = {}) {
+    if (!lineRgbas || lineRgbas.length === 0) {
+        throw new RangeError("analyzeShotRgba requires at least one frame");
+    }
+    const maxGapPx = opts.maxGapPx ?? 8;
+    const inkThreshold = opts.inkThreshold ?? 96;
+    const denoiseMode = opts.denoiseMode ?? 1;
+    const sliverMaxArea = opts.sliverMaxArea ?? 24;
+    const backend = getActiveBackend(opts.backend ?? "auto");
+    const bms = opts.barrierMasks;
+    const frames = lineRgbas.map((rgba, idx) => {
+        let barrierMask = null;
+        if (bms instanceof Map) {
+            barrierMask = bms.get(idx) ?? null;
+        }
+        else if (Array.isArray(bms) && idx < bms.length) {
+            barrierMask = bms[idx] ?? null;
+        }
+        return analyzeFrameRgba(rgba, width, height, { ...opts, barrierMask });
+    });
+    const T = frames.length;
+    const fwdEdges = Array.from({ length: T }, () => []);
+    const bwdEdges = Array.from({ length: T }, () => []);
+    const fwdIn = frames.map((f) => Array.from({ length: f.nRegions }, () => []));
+    const bwdIn = frames.map((f) => Array.from({ length: f.nRegions }, () => []));
+    for (let t = 0; t < T - 1; t++) {
+        const { fe, be, fwdInB, bwdInA } = computePairGraph(frames[t], frames[t + 1], width, height, backend);
+        fwdEdges[t] = fe;
+        bwdEdges[t + 1] = be;
+        fwdIn[t + 1] = fwdInB;
+        bwdIn[t] = bwdInA;
+    }
+    const objRelockGeom = precomputeObjectRelockGeom(frames, width, height);
+    return {
+        width,
+        height,
+        frames,
+        fwdEdges,
+        bwdEdges,
+        fwdIn,
+        bwdIn,
+        objRelockGeom,
+        maxGapPx,
+        inkThreshold,
+        denoiseMode,
+        sliverMaxArea,
+        absorbKageSen: opts.absorbKageSen !== false,
+        chromaThresh: opts.chromaThresh ?? 42,
+        kageMaskFlags: opts.kageMaskFlags ?? 7,
+    };
+}
+function deriveAnimeShadeHex(baseHex, role) {
+    const s = baseHex.trim().replace(/^#/, "");
+    let r = 180;
+    let g = 180;
+    let b = 180;
+    if (/^[0-9a-fA-F]{3}$/.test(s)) {
+        r = parseInt(s[0] + s[0], 16);
+        g = parseInt(s[1] + s[1], 16);
+        b = parseInt(s[2] + s[2], 16);
+    }
+    else if (/^[0-9a-fA-F]{6}$/.test(s)) {
+        r = parseInt(s.slice(0, 2), 16);
+        g = parseInt(s.slice(2, 4), 16);
+        b = parseInt(s.slice(4, 6), 16);
+    }
+    let nr = r;
+    let ng = g;
+    let nb = b;
+    if (role === "highlight") {
+        nr = Math.min(255, Math.floor(r + (255 - r) * 0.36 + 0.5));
+        ng = Math.min(255, Math.floor(g + (252 - g) * 0.34 + 0.5));
+        nb = Math.min(255, Math.floor(b + (240 - b) * 0.24 + 0.5));
+    }
+    else if (role === "deep_shadow") {
+        nr = Math.max(0, Math.floor(r * 0.56 + 0.5));
+        ng = Math.max(0, Math.floor(g * 0.52 + 0.5));
+        nb = Math.max(0, Math.floor(b * 0.64 + 0.5));
+    }
+    else {
+        nr = Math.max(0, Math.floor(r * 0.74 + 0.5));
+        ng = Math.max(0, Math.floor(g * 0.70 + 0.5));
+        nb = Math.max(0, Math.floor(b * 0.80 + 0.5));
+    }
+    return `#${nr.toString(16).padStart(2, "0")}${ng.toString(16).padStart(2, "0")}${nb.toString(16).padStart(2, "0")}`;
+}
+export function autoSeedKageRegions(frame, seedEdits, swatches, channelRoles = { 1: "highlight", 2: "shadow", 3: "deep_shadow" }) {
+    const roleSuffix = {
+        highlight: "Highlight",
+        shadow: "Shadow",
+        deep_shadow: "Deep Shadow",
+    };
+    const baseEdits = { ...seedEdits };
+    const edits = { ...seedEdits };
+    const outSwatches = swatches.slice();
+    const kbc = frame.kageBorderChannels;
+    if (!kbc || kbc.size === 0)
+        return { edits, swatches: outSwatches };
+    const swById = new Map(outSwatches.map((s) => [s.id, s]));
+    const regionRootBase = new Map();
+    for (const [k, v] of Object.entries(baseEdits))
+        regionRootBase.set(Number(k), v);
+    const derived = new Map();
+    let nextId = outSwatches.reduce((m, s) => (s.id > m ? s.id : m), 0) + 1;
+    const getOrCreate = (baseLbl, role) => {
+        const key = `${baseLbl}:${role}`;
+        let sid = derived.get(key);
+        if (sid === undefined) {
+            const baseSw = swById.get(baseLbl);
+            sid = nextId++;
+            const newSw = {
+                ...baseSw,
+                id: sid,
+                name: `${baseSw.name} ${roleSuffix[role] ?? "Shadow"}`,
+                hex: deriveAnimeShadeHex(baseSw.hex, role),
+            };
+            outSwatches.push(newSw);
+            swById.set(sid, newSw);
+            derived.set(key, sid);
+        }
+        return sid;
+    };
+    for (let passIdx = 0; passIdx < 2; passIdx++) {
+        const sourceMap = passIdx === 0 ? baseEdits : { ...edits };
+        const newAssigns = [];
+        for (let r = 1; r < frame.nRegions; r++) {
+            if (edits[r] !== undefined)
+                continue;
+            const ri = frame.regions[r];
+            let bestRoot = 0;
+            let bestCh = 0;
+            let bestFrac = 0;
+            for (const [nbR, frac] of ri.neighbors) {
+                if (nbR <= 0 || sourceMap[nbR] === undefined)
+                    continue;
+                const ch = kbc.get(`${r},${nbR}`) ?? 0;
+                if (ch > 0 && frac > bestFrac) {
+                    const rootLbl = regionRootBase.get(nbR) ?? sourceMap[nbR];
+                    if (swById.has(rootLbl)) {
+                        bestFrac = frac;
+                        bestRoot = rootLbl;
+                        bestCh = ch;
+                    }
+                }
+            }
+            if (passIdx === 0 && bestRoot > 0) {
+                let defer = false;
+                for (const [nbR, frac] of ri.neighbors) {
+                    if (nbR > 0 && sourceMap[nbR] === undefined && (kbc.get(`${r},${nbR}`) ?? 0) > 0) {
+                        if (frame.regions[nbR].area > ri.area && frac > bestFrac) {
+                            defer = true;
+                            break;
+                        }
+                    }
+                }
+                if (defer)
+                    continue;
+            }
+            if (bestRoot > 0 && bestCh > 0)
+                newAssigns.push([r, bestRoot, bestCh]);
+        }
+        for (const [r, rootLbl, ch] of newAssigns) {
+            const role = channelRoles[ch] ?? "shadow";
+            edits[r] = getOrCreate(rootLbl, role);
+            regionRootBase.set(r, rootLbl);
+        }
+    }
+    return { edits, swatches: outSwatches };
+}
+export function updateFrameInShot(cache, frameIdx, lineFrame, opts = {}) {
     const T = cache.frames.length;
     if (frameIdx < 0 || frameIdx >= T) {
         throw new RangeError(`frameIdx ${frameIdx} out of bounds for ${T} frames`);
@@ -757,14 +1117,27 @@ export function updateFrameInShot(cache, frameIdx, lineGray, opts = {}) {
     const denoiseMode = opts.denoiseMode ?? cache.denoiseMode ?? 1;
     const sliverMaxArea = opts.sliverMaxArea ?? cache.sliverMaxArea ?? 24;
     const backend = getActiveBackend(opts.backend ?? "auto");
-    const newF = analyzeFrame(lineGray, cache.width, cache.height, {
-        maxGapPx,
-        inkThreshold,
-        denoiseMode,
-        sliverMaxArea,
-        barrierMask: opts.barrierMask ?? null,
-        backend: opts.backend ?? "auto",
-    });
+    const isRgba = lineFrame.length === cache.width * cache.height * 4;
+    const newF = isRgba
+        ? analyzeFrameRgba(lineFrame, cache.width, cache.height, {
+            maxGapPx,
+            inkThreshold,
+            denoiseMode,
+            sliverMaxArea,
+            absorbKageSen: opts.absorbKageSen ?? cache.absorbKageSen ?? true,
+            chromaThresh: opts.chromaThresh ?? cache.chromaThresh ?? 42,
+            kageMaskFlags: opts.kageMaskFlags ?? cache.kageMaskFlags ?? 7,
+            barrierMask: opts.barrierMask ?? null,
+            backend: opts.backend ?? "auto",
+        })
+        : analyzeFrame(lineFrame, cache.width, cache.height, {
+            maxGapPx,
+            inkThreshold,
+            denoiseMode,
+            sliverMaxArea,
+            barrierMask: opts.barrierMask ?? null,
+            backend: opts.backend ?? "auto",
+        });
     const frames = cache.frames.slice();
     frames[frameIdx] = newF;
     const fwdEdges = cache.fwdEdges.slice();
@@ -801,6 +1174,9 @@ export function updateFrameInShot(cache, frameIdx, lineGray, opts = {}) {
         inkThreshold: T === 1 ? inkThreshold : (cache.inkThreshold ?? 96),
         denoiseMode: T === 1 ? denoiseMode : (cache.denoiseMode ?? 1),
         sliverMaxArea: T === 1 ? sliverMaxArea : (cache.sliverMaxArea ?? 24),
+        absorbKageSen: cache.absorbKageSen,
+        chromaThresh: cache.chromaThresh,
+        kageMaskFlags: cache.kageMaskFlags,
     };
 }
 function argmaxRow(probs, rowOffset, C) {
@@ -923,7 +1299,14 @@ export function propagateLabels(cache, keyframeEdits) {
                     acc[c] = Math.fround(acc[c] + Math.fround(wsc * srcP[roff + c]));
                 }
             }
-            acc[bgIdx] = Math.fround(acc[bgIdx] * Math.fround(0.02));
+            let rawTot = 0.0;
+            for (let c = 0; c < C; c++)
+                rawTot += acc[c];
+            if (rawTot <= 1e-6)
+                continue;
+            if (acc[bgIdx] < 0.55 * rawTot) {
+                acc[bgIdx] = Math.fround(acc[bgIdx] * Math.fround(0.02));
+            }
             let tot = 0.0;
             for (let c = 0; c < C; c++)
                 tot += acc[c];
@@ -935,14 +1318,63 @@ export function propagateLabels(cache, keyframeEdits) {
             dstC[s] = Math.fround(newC);
         }
     };
-    // PHASE 1: Unbroken-lineage forward tracking
-    for (let t = 1; t < T; t++)
-        sweepStep(t, t - 1, cache.fwdIn[t], 0.28);
-    // PHASE 2: O(N) cached Whole-Object Keyframe-0 Hungarian Re-Lock
+    // PHASE 1: Unbroken-lineage forward tracking (+ empty-merge return to original Key-0 empty shape)
     const fr0 = cache.frames[0];
     const lbl0 = new Int32Array(fr0.nRegions);
     for (let r = 0; r < fr0.nRegions; r++)
         lbl0[r] = argmaxRow(probs[0], r * C, C);
+    const relockedBg = Array.from({ length: T }, () => new Set());
+    for (let t = 1; t < T; t++) {
+        sweepStep(t, t - 1, cache.fwdIn[t], 0.26);
+        const ftP1 = cache.frames[t];
+        for (const rel of cache.objRelockGeom[t]) {
+            if (rel.qual < 0.70)
+                continue;
+            const otP1 = ftP1.objects[rel.otIdx];
+            for (const r of otP1.regionIds) {
+                if (locked[t][r])
+                    continue;
+                const r0 = rel.rmap.get(r);
+                if (r0 === undefined)
+                    continue;
+                if (lbl0[r0] !== bgIdx)
+                    continue;
+                const rtInfo = ftP1.regions[r];
+                const r0Info = fr0.regions[r0];
+                if (rtInfo.depth !== r0Info.depth)
+                    continue;
+                if (Math.abs(Math.log(Math.max(1.0, rtInfo.area) / Math.max(1.0, r0Info.area))) > 0.35)
+                    continue;
+                if (Math.hypot(rtInfo.relX - r0Info.relX, rtInfo.relY - r0Info.relY) > 0.08)
+                    continue;
+                let hasBgPred = false;
+                let hasLargeFgPred = false;
+                for (const [pr, pw, pmi] of cache.fwdIn[t][r]) {
+                    if (pw < 0.20 && pmi < 0.25)
+                        continue;
+                    const pl = argmaxRow(probs[t - 1], pr * C, C);
+                    if (pl === bgIdx) {
+                        if (pr === 0 || conf[t - 1][pr] >= 0.50)
+                            hasBgPred = true;
+                    }
+                    else if (cache.frames[t - 1].regions[pr].area >= 0.60 * rtInfo.area) {
+                        hasLargeFgPred = true;
+                    }
+                }
+                if (hasBgPred && !hasLargeFgPred) {
+                    if (argmaxRow(probs[t], r * C, C) !== bgIdx) {
+                        const off = r * C;
+                        for (let c = 0; c < C; c++)
+                            probs[t][off + c] = 0.0;
+                        probs[t][off + bgIdx] = 1.0;
+                        conf[t][r] = Math.fround(0.98);
+                    }
+                    relockedBg[t].add(r);
+                }
+            }
+        }
+    }
+    // PHASE 2: O(N) cached Whole-Object Keyframe-0 Hungarian Re-Lock
     const kf0AdjPairs = new Set();
     for (let r = 1; r < fr0.nRegions; r++) {
         const la = lbl0[r];
@@ -977,10 +1409,12 @@ export function propagateLabels(cache, keyframeEdits) {
                 if (conf[t][r] < 0.5)
                     continue;
                 const lr = curL[r];
+                if (lr === bgIdx)
+                    continue;
                 for (const [nb, frac] of ft.regions[r].neighbors) {
                     if (nb > 0 && frac >= 0.12 && conf[t][nb] >= 0.5) {
                         const ln = curL[nb];
-                        if (lr !== ln && !kf0AdjPairs.has((lr << 16) | ln)) {
+                        if (ln !== bgIdx && lr !== ln && !kf0AdjPairs.has((lr << 16) | ln)) {
                             hasIllegalAdj = true;
                             break;
                         }
@@ -992,22 +1426,28 @@ export function propagateLabels(cache, keyframeEdits) {
             let disagreeA = 0;
             for (const r of ot.regionIds) {
                 const m0 = rel.rmap.get(r);
-                if (m0 !== undefined && (conf[t][r] < 0.5 || curL[r] !== lbl0[m0])) {
+                if (m0 !== undefined &&
+                    !(curL[r] === bgIdx && conf[t][r] >= 0.6) &&
+                    (conf[t][r] < 0.5 || curL[r] !== lbl0[m0])) {
                     disagreeA += ft.regions[r].area;
                 }
             }
             const needsObjRelock = lowA > 0.1 * totA ||
-                (hasIllegalAdj && rel.qual >= 0.62) ||
+                (hasIllegalAdj && rel.qual >= 0.62 && disagreeA > 0.08 * totA) ||
                 (rel.qual >= 0.7 && disagreeA > 0.14 * totA);
             if (!needsObjRelock)
                 continue;
-            const relockAll = lowA > 0.25 * totA || hasIllegalAdj || (rel.qual >= 0.7 && disagreeA > 0.14 * totA);
+            const relockAll = lowA > 0.25 * totA ||
+                (hasIllegalAdj && disagreeA > 0.08 * totA) ||
+                (rel.qual >= 0.7 && disagreeA > 0.14 * totA);
             const relockC = Math.fround(Math.min(0.95, 0.78 + 0.2 * rel.qual));
             for (const r of ot.regionIds) {
                 if (locked[t][r])
                     continue;
                 const m0 = rel.rmap.get(r);
                 if (m0 === undefined)
+                    continue;
+                if (curL[r] === bgIdx && conf[t][r] >= 0.6)
                     continue;
                 if (relockAll || conf[t][r] < 0.72) {
                     const li = lbl0[m0];
@@ -1026,9 +1466,9 @@ export function propagateLabels(cache, keyframeEdits) {
     // PHASE 3: Bidirectional sandwich propagation
     for (let pass = 0; pass < 2; pass++) {
         for (let t = T - 2; t >= 1; t--)
-            sweepStep(t, t + 1, cache.bwdIn[t], 0.28);
+            sweepStep(t, t + 1, cache.bwdIn[t], 0.26);
         for (let t = 1; t < T; t++)
-            sweepStep(t, t - 1, cache.fwdIn[t], 0.28);
+            sweepStep(t, t - 1, cache.fwdIn[t], 0.26);
     }
     // PHASE 3B: Surgical 1-to-1 Track Ripple for Artist Correction Clicks on t > 0
     const maxByW = (elist) => {
@@ -1047,7 +1487,11 @@ export function propagateLabels(cache, keyframeEdits) {
             if (elist.length === 0)
                 break;
             const [br, bw, bmi] = maxByW(elist);
-            if ((bw < 0.45 && bmi < 0.48) || locked[curT - 1][br])
+            if ((bw < 0.45 && bmi < 0.48) || locked[curT - 1][br] || relockedBg[curT - 1].has(br))
+                break;
+            const curA = Math.max(1, cache.frames[curT].regions[curR].area);
+            const brA = Math.max(1, cache.frames[curT - 1].regions[br].area);
+            if (brA > 2.2 * curA || curA > 2.2 * brA)
                 break;
             const outE = cache.bwdIn[curT - 1][br];
             if (outE.length === 0 || maxByW(outE)[0] !== curR)
@@ -1069,7 +1513,11 @@ export function propagateLabels(cache, keyframeEdits) {
             if (elist.length === 0)
                 break;
             const [bs, bw, bmi] = maxByW(elist);
-            if ((bw < 0.45 && bmi < 0.48) || locked[curT + 1][bs])
+            if ((bw < 0.45 && bmi < 0.48) || locked[curT + 1][bs] || relockedBg[curT + 1].has(bs))
+                break;
+            const curA = Math.max(1, cache.frames[curT].regions[curR].area);
+            const bsA = Math.max(1, cache.frames[curT + 1].regions[bs].area);
+            if (bsA > 2.2 * curA || curA > 2.2 * bsA)
                 break;
             const inE = cache.fwdIn[curT + 1][bs];
             if (inE.length === 0 || maxByW(inE)[0] !== curR)
@@ -1151,6 +1599,28 @@ export function propagateLabels(cache, keyframeEdits) {
                     if (sv > bestPerLbl[pr.li])
                         bestPerLbl[pr.li] = sv;
                 }
+                for (const [prR, pw] of cache.fwdIn[t][r]) {
+                    const sc = conf[t - 1][prR];
+                    if (pw >= 0.14 && sc >= 0.5) {
+                        const wsc = Math.fround(0.45 * pw * sc);
+                        const po = prR * C;
+                        for (let c = 0; c < C; c++) {
+                            bestPerLbl[c] = Math.fround(bestPerLbl[c] + Math.fround(wsc * probs[t - 1][po + c]));
+                        }
+                    }
+                }
+                if (t + 1 < T) {
+                    for (const [nxR, nw] of cache.bwdIn[t][r]) {
+                        const sc = conf[t + 1][nxR];
+                        if (nw >= 0.14 && sc >= 0.5) {
+                            const wsc = Math.fround(0.45 * nw * sc);
+                            const po = nxR * C;
+                            for (let c = 0; c < C; c++) {
+                                bestPerLbl[c] = Math.fround(bestPerLbl[c] + Math.fround(wsc * probs[t + 1][po + c]));
+                            }
+                        }
+                    }
+                }
                 bestPerLbl[bgIdx] = 0.0;
                 let maxS = 0.0;
                 for (let c = 0; c < C; c++) {
@@ -1205,17 +1675,39 @@ export function propagateLabels(cache, keyframeEdits) {
     }
     const outLabels = [];
     const outConf = [];
+    const minOpenU2 = Math.max(16, Math.floor(cache.width * cache.height * 0.00034 + 0.5));
     for (let t = 0; t < T; t++) {
-        const nr = cache.frames[t].nRegions;
+        const fr = cache.frames[t];
+        const nr = fr.nRegions;
         const rl = new Int32Array(nr);
         const rc = new Float32Array(nr);
         const p = probs[t];
+        const u2Lost = new Set();
+        if (t > 0) {
+            const prevFr = cache.frames[t - 1];
+            const prevOa = prevFr.openAreas;
+            const prevFe = cache.fwdEdges[t - 1];
+            for (let rPrev = 1; rPrev < prevFr.nRegions; rPrev++) {
+                if (hardIdx[t - 1][rPrev] === bgIdx)
+                    continue;
+                const oaPrev = prevOa ? prevOa[rPrev] : prevFr.regions[rPrev].area;
+                if (oaPrev < minOpenU2)
+                    continue;
+                const elist = prevFe[rPrev];
+                if (elist.length > 0 && elist[0].dst > 0 && elist[0].recallSrc >= 0.55) {
+                    u2Lost.add(elist[0].dst);
+                }
+            }
+        }
+        const kbc = fr.kageBorderChannels;
         for (let r = 0; r < nr; r++) {
             rl[r] = labelsSorted[hardIdx[t][r]];
             if (locked[t][r]) {
                 rc[r] = 1.0;
+                continue;
             }
-            else if (C >= 2) {
+            let margin = 1.0;
+            if (C >= 2) {
                 let top1 = -1;
                 let top2 = -1;
                 const off = r * C;
@@ -1229,10 +1721,145 @@ export function propagateLabels(cache, keyframeEdits) {
                         top2 = v;
                     }
                 }
-                rc[r] = Math.fround((top1 - top2) * conf[t][r]);
+                margin = top1 - top2;
+            }
+            const baseC = margin * conf[t][r];
+            const li = hardIdx[t][r];
+            if (li === bgIdx) {
+                let hasKage = false;
+                if (kbc && kbc.size > 0) {
+                    for (const nb of fr.regions[r].neighbors.keys()) {
+                        if (kbc.has(`${r},${nb}`)) {
+                            hasKage = true;
+                            break;
+                        }
+                    }
+                }
+                if (hasKage) {
+                    rc[r] = Math.fround(0.15);
+                }
+                else if (t === 0) {
+                    rc[r] = Math.fround(0.20);
+                }
+                else if (u2Lost.has(r) && !relockedBg[t].has(r)) {
+                    rc[r] = Math.fround(0.25);
+                }
+                else {
+                    let hasInteriorEmpty = false;
+                    let hasExtAir = false;
+                    for (const [pr, pw, pmi] of cache.fwdIn[t][r]) {
+                        if (hardIdx[t - 1][pr] === bgIdx && (pw >= 0.35 || pmi >= 0.35)) {
+                            if (pr === 0) {
+                                hasExtAir = true;
+                            }
+                            else if (outConf[t - 1][pr] >= 0.50 &&
+                                (pmi >= 0.45 || fr.regions[r].area >= 0.55 * cache.frames[t - 1].regions[pr].area)) {
+                                hasInteriorEmpty = true;
+                                break;
+                            }
+                        }
+                    }
+                    rc[r] = Math.fround(hasInteriorEmpty ? Math.max(0.75, baseC) : hasExtAir ? 0.55 : 0.20);
+                }
+                continue;
+            }
+            let bestPr = -1;
+            let bestPw = -1.0;
+            let bestPmi = 0.0;
+            let bestRefT = -1;
+            let mergeConflict = false;
+            let sameLblCnt = 0;
+            let sameLblArea = 0;
+            let sameLblMi = 0.0;
+            let sameLblMaxC = -1.0;
+            if (t > 0) {
+                const lblMaxA = new Map();
+                for (const [pr, pw, pmi] of cache.fwdIn[t][r]) {
+                    if (pr <= 0)
+                        continue;
+                    const pli = hardIdx[t - 1][pr];
+                    if (pli === li) {
+                        if (pw > bestPw) {
+                            bestPw = pw;
+                            bestPr = pr;
+                            bestPmi = pmi;
+                            bestRefT = t - 1;
+                        }
+                        if (pw >= 0.15) {
+                            sameLblCnt += 1;
+                            sameLblArea += cache.frames[t - 1].regions[pr].area;
+                            sameLblMi += pmi;
+                            const pcVal = outConf[t - 1][pr];
+                            if (pcVal > sameLblMaxC)
+                                sameLblMaxC = pcVal;
+                        }
+                    }
+                    if (pw >= 0.25 && pli !== bgIdx) {
+                        const pa = cache.frames[t - 1].regions[pr].area;
+                        if (pa > (lblMaxA.get(pli) ?? 0))
+                            lblMaxA.set(pli, pa);
+                    }
+                }
+                if (lblMaxA.size >= 2) {
+                    let aWin = lblMaxA.get(li) ?? 0;
+                    if (aWin === 0) {
+                        for (const a of lblMaxA.values())
+                            if (a > aWin)
+                                aWin = a;
+                    }
+                    let aOther = 0;
+                    for (const [k, a] of lblMaxA) {
+                        if (k !== li && a > aOther)
+                            aOther = a;
+                    }
+                    if (aOther >= 0.30 * Math.max(1, aWin))
+                        mergeConflict = true;
+                }
+            }
+            if (bestPr < 0 && t + 1 < T) {
+                for (const [nrId, nw, nmi] of cache.bwdIn[t][r]) {
+                    if (nrId > 0 && (t === 0 || locked[t + 1][nrId]) && hardIdx[t + 1][nrId] === li && nw > bestPw) {
+                        bestPw = nw;
+                        bestPr = nrId;
+                        bestPmi = nmi;
+                        bestRefT = t + 1;
+                    }
+                }
+            }
+            if (bestPr < 0) {
+                rc[r] = Math.fround(Math.min(baseC, 0.35));
+            }
+            else if (mergeConflict) {
+                rc[r] = Math.fround(Math.min(baseC, 0.42));
             }
             else {
-                rc[r] = conf[t][r];
+                const ra = cache.frames[bestRefT].regions[bestPr];
+                const rb = fr.regions[r];
+                const isSameMerge = bestRefT === t - 1 && sameLblCnt >= 2;
+                const geomIou = isSameMerge ? Math.min(1.0, sameLblMi) : bestPmi;
+                const refArea = isSameMerge ? sameLblArea : ra.area;
+                const areaFit = Math.exp(-Math.abs(Math.log(Math.max(1.0, rb.area) / Math.max(1.0, refArea))) / 0.65);
+                const effAreaFit = rb.area <= refArea ? Math.max(areaFit, Math.min(1.0, geomIou / 0.65)) : areaFit;
+                const shiftFit = Math.exp(-Math.hypot(rb.relX - ra.relX, rb.relY - ra.relY) / 0.14);
+                const geomScore = 0.45 * Math.min(1.0, geomIou) + 0.30 * effAreaFit + 0.25 * shiftFit;
+                const prevC = isSameMerge && sameLblMaxC >= 0.0
+                    ? sameLblMaxC
+                    : bestRefT === t - 1
+                        ? outConf[bestRefT][bestPr]
+                        : 1.0;
+                const effBase = isSameMerge ? Math.max(baseC, margin * Math.min(0.98, prevC * 0.996)) : baseC;
+                if (prevC <= 0.361) {
+                    rc[r] = Math.fround(Math.min(effBase, 0.36));
+                }
+                else if (geomIou >= 0.72 && effAreaFit >= 0.75 && shiftFit >= 0.75 && margin >= 0.85) {
+                    rc[r] = Math.fround(Math.max(effBase, Math.min(0.95, 0.75 + 0.20 * geomScore)));
+                }
+                else if (geomScore < 0.55) {
+                    rc[r] = Math.fround(Math.min(effBase, 0.15 + 0.75 * geomScore));
+                }
+                else {
+                    rc[r] = Math.fround(Math.min(effBase, 0.30 + 0.70 * geomScore));
+                }
             }
         }
         outLabels.push(rl);
@@ -1246,11 +1873,54 @@ export function propagateLabels(cache, keyframeEdits) {
             out[i] = rl[rm[i]];
         return out;
     };
+    const flaggedRegions = (threshold = 0.65, minOpenArea = null) => {
+        const out = new Map();
+        if (cache.frames.length === 0)
+            return out;
+        const minOpen = minOpenArea === null
+            ? Math.max(16, Math.floor(cache.width * cache.height * 0.00034 + 0.5))
+            : Math.max(0, Math.floor(minOpenArea));
+        for (let t = 0; t < T; t++) {
+            const fr = cache.frames[t];
+            const rc = outConf[t];
+            const lk = locked[t];
+            const oa = fr.openAreas;
+            const rids = [];
+            for (let r = 1; r < rc.length; r++) {
+                if (lk[r])
+                    continue;
+                const openA = oa ? oa[r] : fr.regions[r].area;
+                if (rc[r] < threshold && openA >= minOpen)
+                    rids.push(r);
+            }
+            if (rids.length > 0)
+                out.set(t, rids);
+        }
+        return out;
+    };
+    const lowConfidenceFrames = (threshold = 0.65, minOpenArea = null) => {
+        const flagged = flaggedRegions(threshold, minOpenArea);
+        const out = [];
+        for (const [t, rids] of flagged) {
+            let mn = 1.0;
+            for (const r of rids) {
+                const c = outConf[t][r];
+                if (c < mn)
+                    mn = c;
+            }
+            out.push([t, mn, rids.length]);
+        }
+        out.sort((a, b) => a[1] - b[1] || b[2] - a[2] || a[0] - b[0]);
+        return out;
+    };
     return {
         regionLabels: outLabels,
         regionConf: outConf,
         frames: cache.frames,
+        locked,
         renderFrame,
         renderAll: () => Array.from({ length: T }, (_, t) => renderFrame(t)),
+        flaggedRegions,
+        lowConfidenceFrames,
     };
 }

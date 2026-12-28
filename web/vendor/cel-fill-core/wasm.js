@@ -8,10 +8,11 @@ var __rewriteRelativeImportExtension = (this && this.__rewriteRelativeImportExte
     }
     return path;
 };
-import { computeCelShadowTs as tsComputeCelShadow, computeCoarseFlow as tsComputeCoarseFlow, extractInk as tsExtractInk, regionStatsAndRag as tsRegionStatsAndRag, segmentFrame as tsSegmentFrame, warpedOverlap as tsWarpedOverlap, } from "./pixel.js";
+import { computeCelShadowTs as tsComputeCelShadow, computeCoarseFlow as tsComputeCoarseFlow, extractInk as tsExtractInk, extractKageSenTs as tsExtractKageSen, regionStatsAndRag as tsRegionStatsAndRag, segmentFrame as tsSegmentFrame, warpedOverlap as tsWarpedOverlap, } from "./pixel.js";
 export const pureTsBackend = {
     name: "ts",
     extractInk: tsExtractInk,
+    extractKageSen: tsExtractKageSen,
     segmentFrame: tsSegmentFrame,
     computeCoarseFlow: tsComputeCoarseFlow,
     regionStatsAndRag: tsRegionStatsAndRag,
@@ -19,6 +20,9 @@ export const pureTsBackend = {
     computeCelShadow: tsComputeCelShadow,
 };
 const MAX_REGIONS_MATRIX = 4096;
+function cfDimsOk(W, H) {
+    return W > 0 && H > 0 && W <= 30000 && H <= 30000 && W * H <= 67108864;
+}
 function assertMatrixBound(nA, nB, label) {
     if (nA <= 0 || nB <= 0 || nA > MAX_REGIONS_MATRIX || nB > MAX_REGIONS_MATRIX) {
         throw new RangeError(`cel-fill ${label} region count (${nA}x${nB}) exceeds safe limit (${MAX_REGIONS_MATRIX}); increase ink threshold or denoise.`);
@@ -28,13 +32,19 @@ function createWasmBackend(ex) {
     return {
         name: "wasm",
         extractInk(gray, W, H, inkThreshold = 96, denoiseMode = 1) {
+            if (!cfDimsOk(W, H)) {
+                return { inkAlpha: new Uint8Array(0), isInk: new Uint8Array(0) };
+            }
             const N = W * H;
+            if (gray.length < N) {
+                throw new RangeError(`extractInk buffer length (${gray.length}) < ${N}`);
+            }
             const mark = ex.cf_wasm_mark();
             try {
                 const pGray = ex.cf_wasm_alloc(N);
                 const pAlpha = ex.cf_wasm_alloc(N);
                 const pInk = ex.cf_wasm_alloc(N);
-                new Uint8Array(ex.memory.buffer, pGray, N).set(gray);
+                new Uint8Array(ex.memory.buffer, pGray, N).set(gray.subarray(0, N));
                 ex.cf_extract_ink(pGray, pAlpha, pInk, W, H, inkThreshold, denoiseMode);
                 const inkAlpha = new Uint8Array(ex.memory.buffer, pAlpha, N).slice();
                 const isInk = new Uint8Array(ex.memory.buffer, pInk, N).slice();
@@ -44,11 +54,45 @@ function createWasmBackend(ex) {
                 ex.cf_wasm_reset(mark);
             }
         },
+        extractKageSen(rgba, W, H, inkThreshold = 96, chromaThresh = 42, kageMaskFlags = 7) {
+            const valid = cfDimsOk(W, H);
+            const N = valid ? W * H : 0;
+            if (!valid || rgba.length < N * 4) {
+                return {
+                    mainInkAlpha: new Uint8Array(N),
+                    wallAlpha: new Uint8Array(N),
+                    isWall: new Uint8Array(N),
+                    kageType: new Uint8Array(N),
+                };
+            }
+            const mark = ex.cf_wasm_mark();
+            try {
+                const pRgba = ex.cf_wasm_alloc(N * 4);
+                const pMain = ex.cf_wasm_alloc(N);
+                const pWall = ex.cf_wasm_alloc(N);
+                const pIsW = ex.cf_wasm_alloc(N);
+                const pKage = ex.cf_wasm_alloc(N);
+                new Uint8Array(ex.memory.buffer, pRgba, N * 4).set(rgba.subarray(0, N * 4));
+                ex.cf_extract_kage_sen(pRgba, pMain, pWall, pIsW, pKage, W, H, inkThreshold, chromaThresh, kageMaskFlags);
+                return {
+                    mainInkAlpha: new Uint8Array(ex.memory.buffer, pMain, N).slice(),
+                    wallAlpha: new Uint8Array(ex.memory.buffer, pWall, N).slice(),
+                    isWall: new Uint8Array(ex.memory.buffer, pIsW, N).slice(),
+                    kageType: new Uint8Array(ex.memory.buffer, pKage, N).slice(),
+                };
+            }
+            finally {
+                ex.cf_wasm_reset(mark);
+            }
+        },
         segmentFrame(isInk, inkAlpha, W, H, maxGapPx = 8, sliverMaxArea = 24, userBarrier = null) {
-            if (W <= 0 || H <= 0) {
+            if (!cfDimsOk(W, H)) {
                 return { regionMap: new Int32Array(0), edtSqOut: new Int32Array(0), nRegions: 1 };
             }
             const N = W * H;
+            if (isInk.length < N || inkAlpha.length < N) {
+                throw new RangeError(`segmentFrame buffer length < ${N}`);
+            }
             if (userBarrier != null && userBarrier.length !== N) {
                 throw new RangeError(`userBarrier length (${userBarrier.length}) does not match frame (${N})`);
             }
@@ -143,8 +187,10 @@ function createWasmBackend(ex) {
             }
         },
         computeCelShadow(labels, W, H, lightX = -0.70710678, lightY = -0.70710678, widthPx = 12.0, softness = 0.15) {
+            if (!cfDimsOk(W, H))
+                return new Uint8Array(0);
             const N = W * H;
-            if (W <= 0 || H <= 0 || labels.length < N)
+            if (labels.length < N)
                 return new Uint8Array(0);
             const mark = ex.cf_wasm_mark();
             try {

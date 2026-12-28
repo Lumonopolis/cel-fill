@@ -15,7 +15,7 @@ static void cf_heap_ensure(uintptr_t end_addr) {
         if (diff > 0x7FFF0000UL) __builtin_trap();
         uintptr_t need_pages = (diff + 65535UL) >> 16;
         if (need_pages > 32767UL) __builtin_trap();
-        if (__builtin_wasm_memory_grow(0, (int)need_pages) == -1) __builtin_trap();
+        if ((size_t)__builtin_wasm_memory_grow(0, (size_t)need_pages) == (size_t)-1) __builtin_trap();
     }
 }
 
@@ -156,6 +156,13 @@ void cf_edt_sq(const uint8_t *wall, int32_t *edt_sq, int W, int H) {
     }
     double *z = (double *)malloc((size_t)(max_dim + 1) * sizeof(double));
     int32_t *tmp = (int32_t *)malloc((size_t)W * H * sizeof(int32_t));
+    if (!z || !tmp) {
+        free(f); free(d); free(v); free(z); free(tmp);
+#ifdef __wasm__
+        cf_heap_ptr = saved_hp;
+#endif
+        return;
+    }
 
     for (int x = 0; x < W; x++) {
         for (int y = 0; y < H; y++) {
@@ -191,6 +198,7 @@ static void apply_ridge_hysteresis(
     if (weak_thresh >= ink_threshold || W < 5 || H < 5) return;
     int N = W * H;
     uint8_t *ridge = (uint8_t *)calloc((size_t)N, 1);
+    if (!ridge) return;
     const int d4x[4] = {1, 0, 1, 1};
     const int d4y[4] = {0, 1, 1, -1};
     for (int y = 2; y < H - 2; y++) {
@@ -219,6 +227,10 @@ static void apply_ridge_hysteresis(
         }
     }
     int32_t *q = (int32_t *)malloc((size_t)N * sizeof(int32_t));
+    if (!q) {
+        free(ridge);
+        return;
+    }
     int qh = 0, qt = 0;
     for (int i = 0; i < N; i++) {
         if (is_ink[i]) q[qt++] = i;
@@ -493,22 +505,40 @@ static int cf_bridge_gaps_internal(
             int nb = skel[idx - W] + skel[idx - W + 1] + skel[idx + 1] + skel[idx + W + 1]
                    + skel[idx + W] + skel[idx + W - 1] + skel[idx - 1] + skel[idx - W - 1];
             if (nb == 1) {
-                int cx = x, cy = y, px = -1, py = -1;
+                int cx = x, cy = y, px = -1, py = -1, sx_skip = -1, sy_skip = -1;
                 int trace_x[12], trace_y[12];
                 int tlen = 0;
                 trace_x[tlen] = cx; trace_y[tlen] = cy; tlen++;
                 for (int s = 0; s < 10; s++) {
-                    int nx = -1, ny = -1, cnt = 0;
+                    int c0x = -1, c0y = -1, c1x = -1, c1y = -1, cnt = 0;
                     for (int k = 0; k < 8; k++) {
                         int tx = cx + d8x[k], ty = cy + d8y[k];
-                        if (tx == px && ty == py) continue;
+                        if ((tx == px && ty == py) || (tx == sx_skip && ty == sy_skip)) continue;
                         if (tx < 0 || tx >= W || ty < 0 || ty >= H) continue;
-                        if (skel[ty * W + tx]) { nx = tx; ny = ty; cnt++; }
+                        if (skel[ty * W + tx]) {
+                            if (cnt == 0) { c0x = tx; c0y = ty; }
+                            else if (cnt == 1) { c1x = tx; c1y = ty; }
+                            cnt++;
+                        }
                     }
                     if (cnt == 0) break;
+                    int nx = c0x, ny = c0y;
+                    int is_branch = 0;
+                    if (cnt == 1) {
+                        sx_skip = -1; sy_skip = -1;
+                    } else if (cnt == 2 && (abs(c0x - c1x) + abs(c0y - c1y)) == 1) {
+                        int d0 = abs(c0x - cx) + abs(c0y - cy);
+                        int d1 = abs(c1x - cx) + abs(c1y - cy);
+                        if (d0 >= d1) { nx = c0x; ny = c0y; sx_skip = c1x; sy_skip = c1y; }
+                        else { nx = c1x; ny = c1y; sx_skip = c0x; sy_skip = c0y; }
+                    } else {
+                        is_branch = 1;
+                        if (tlen >= 2) break;
+                        sx_skip = -1; sy_skip = -1;
+                    }
                     px = cx; py = cy; cx = nx; cy = ny;
                     trace_x[tlen] = cx; trace_y[tlen] = cy; tlen++;
-                    if (cnt > 1) break;
+                    if (is_branch) break;
                 }
                 int ref = tlen > 1 ? (tlen - 1) : 0;
                 float dx = (float)(x - trace_x[ref]);
@@ -564,8 +594,9 @@ static int cf_bridge_gaps_internal(
     }
 
     int ray_max = max_gap_px + 4;
+    int interior_ray_max = ray_max < 10 ? ray_max : 10;
     for (int i = 0; i < n_ep; i++) {
-        if (eps[i].used || eps[i].comp_len <= 7) continue;
+        if (eps[i].used || eps[i].comp_len <= 5) continue;
         int hit_x = -1, hit_y = -1;
         int left_ink = 0;
         for (int step = 2; step <= ray_max; step++) {
@@ -585,8 +616,11 @@ static int cf_bridge_gaps_internal(
                 break;
             }
             if (!is_ink[ry * W + rx]) left_ink = 1;
-            else if (left_ink) { hit_x = rx; hit_y = ry; break; }
-            if (left_ink) {
+            else if (left_ink) {
+                if (step <= interior_ray_max) { hit_x = rx; hit_y = ry; }
+                break;
+            }
+            if (left_ink && step <= interior_ray_max) {
                 float px = -eps[i].ty, py = eps[i].tx;
                 int lat_max = (int)(0.38f * (float)step);
                 for (int lat = 1; lat <= lat_max; lat++) {
@@ -729,8 +763,133 @@ int cf_segment_frame_barrier(
     }
     free(bg_core);
 
-    /* Step 3: 4-connected interior region labeling + micro-sliver absorption */
+    /* Step 3a: Core interior region labeling (edt_sq >= 2) splits 1-px grazing pinholes */
     int next_id = 1;
+    for (int i = 0; i < N; i++) {
+        if (wall[i] || region_map[i] != -1 || edt_sq[i] < 2) continue;
+        int rid = next_id++;
+        qh = 0; qt = 0;
+        region_map[i] = rid;
+        queue[qt++] = i;
+        while (qh < qt) {
+            int cur = queue[qh++];
+            int cx = cur % W, cy = cur / W;
+            for (int k = 0; k < 4; k++) {
+                int nx = cx + d4x[k], ny = cy + d4y[k];
+                if (nx < 0 || nx >= W || ny < 0 || ny >= H) continue;
+                int ni = ny * W + nx;
+                if (!wall[ni] && region_map[ni] == -1 && edt_sq[ni] >= 2) {
+                    region_map[ni] = rid;
+                    queue[qt++] = ni;
+                }
+            }
+        }
+    }
+    /* Step 3b: Geodesic watershed from core regions into adjacent edt_sq == 1 rims & pinch throats */
+    qh = 0; qt = 0;
+    for (int i = 0; i < N; i++) {
+        if (region_map[i] <= 0) continue;
+        int cx = i % W, cy = i / W;
+        for (int k = 0; k < 4; k++) {
+            int nx = cx + d4x[k], ny = cy + d4y[k];
+            if (nx >= 0 && nx < W && ny >= 0 && ny < H) {
+                int ni = ny * W + nx;
+                if (!wall[ni] && region_map[ni] == -1) {
+                    queue[qt++] = i;
+                    break;
+                }
+            }
+        }
+    }
+    while (qh < qt) {
+        int cur = queue[qh++];
+        int r = region_map[cur];
+        int cx = cur % W, cy = cur / W;
+        for (int k = 0; k < 4; k++) {
+            int nx = cx + d4x[k], ny = cy + d4y[k];
+            if (nx < 0 || nx >= W || ny < 0 || ny >= H) continue;
+            int ni = ny * W + nx;
+            if (!wall[ni] && region_map[ni] == -1) {
+                region_map[ni] = r;
+                queue[qt++] = ni;
+            }
+        }
+    }
+    /* Merge narrow-ribbon splits across !wall pinholes (only split two substantial rooms with max_edt >= 3px & area >= 160) */
+    if (next_id > 1) {
+        int32_t *r_cnt = (int32_t *)calloc((size_t)next_id, sizeof(int32_t));
+        int32_t *r_maxe = (int32_t *)calloc((size_t)next_id, sizeof(int32_t));
+        uint8_t *r_bdr = (uint8_t *)calloc((size_t)next_id, 1);
+        int32_t *uf = (int32_t *)malloc((size_t)next_id * sizeof(int32_t));
+        int32_t *remap = (int32_t *)malloc((size_t)next_id * sizeof(int32_t));
+        if (r_cnt && r_maxe && r_bdr && uf && remap) {
+            for (int r = 0; r < next_id; r++) uf[r] = r;
+            for (int i = 0; i < N; i++) {
+                int r = region_map[i];
+                if (r <= 0) continue;
+                r_cnt[r]++;
+                if (edt_sq[i] > r_maxe[r]) r_maxe[r] = edt_sq[i];
+                int cx = i % W, cy = i / W;
+                if (cx == 0 || cx == W - 1 || cy == 0 || cy == H - 1) r_bdr[r] = 1;
+            }
+            for (int y = 0; y < H; y++) {
+                int row = y * W;
+                for (int x = 0; x < W; x++) {
+                    int i = row + x;
+                    if (wall[i]) continue;
+                    int r1 = region_map[i];
+                    if (r1 <= 0) continue;
+                    for (int k = 0; k < 2; k++) {
+                        int ni = (k == 0) ? (x + 1 < W ? i + 1 : -1) : (y + 1 < H ? i + W : -1);
+                        if (ni < 0 || wall[ni]) continue;
+                        int r2 = region_map[ni];
+                        if (r2 <= 0 || r2 == r1) continue;
+                        int a = r1; while (uf[a] != a) a = uf[a];
+                        int b = r2; while (uf[b] != b) b = uf[b];
+                        if (a == b) continue;
+                        int min_e = r_maxe[a] < r_maxe[b] ? r_maxe[a] : r_maxe[b];
+                        int min_c = r_cnt[a] < r_cnt[b] ? r_cnt[a] : r_cnt[b];
+                        if (min_e < 9 || min_c < 160) {
+                            if (a > b) { int t = a; a = b; b = t; }
+                            uf[b] = a;
+                            r_cnt[a] += r_cnt[b];
+                            if (r_maxe[b] > r_maxe[a]) r_maxe[a] = r_maxe[b];
+                            r_bdr[a] |= r_bdr[b];
+                        }
+                    }
+                }
+            }
+            for (int r = 1; r < next_id; r++) {
+                int root = r; while (uf[root] != root) root = uf[root];
+                uf[r] = root;
+            }
+            for (int i = 0; i < N; i++) {
+                int r = region_map[i];
+                if (r > 0) region_map[i] = uf[r];
+            }
+            for (int r = 1; r < next_id; r++) {
+                if (uf[r] != r) { r_cnt[r] = 0; r_maxe[r] = 0; }
+            }
+            remap[0] = 0;
+            int kept = 1;
+            for (int r = 1; r < next_id; r++) {
+                if (r_cnt[r] == 0 || (r_cnt[r] <= sliver_max_area && r_maxe[r] <= 2) || (r_bdr[r] && r_cnt[r] <= 16)) {
+                    remap[r] = -1;
+                } else {
+                    remap[r] = kept++;
+                }
+            }
+            if (kept < next_id) {
+                for (int i = 0; i < N; i++) {
+                    int r = region_map[i];
+                    if (r > 0) region_map[i] = remap[r];
+                }
+                next_id = kept;
+            }
+        }
+        free(r_cnt); free(r_maxe); free(r_bdr); free(uf); free(remap);
+    }
+    /* Step 3c: Detached thin strands (max_edt == 1 everywhere) + micro-sliver absorption */
     for (int i = 0; i < N; i++) {
         if (wall[i] || region_map[i] != -1) continue;
         int rid = next_id++;
@@ -757,6 +916,58 @@ int cf_segment_frame_barrier(
         if ((qt <= sliver_max_area && max_e <= 2) || (touches_border && qt <= 16)) {
             for (int k = 0; k < qt; k++) region_map[queue[k]] = -1;
             next_id--;
+        }
+    }
+
+    /* Step 4a: Exterior-facing non-ink user barriers stay transparent (r == 0) while preserving 1-px inner seams */
+    if (user_barrier) {
+        int32_t *ub_dist = (int32_t *)malloc((size_t)N * sizeof(int32_t));
+        if (ub_dist) {
+            qh = 0; qt = 0;
+            for (int i = 0; i < N; i++) {
+                if (region_map[i] != -1 || !user_barrier[i] || is_ink[i]) continue;
+                int cx = i % W, cy = i / W;
+                int adj_bg = 0, adj_fg = 0;
+                for (int k = 0; k < 4; k++) {
+                    int nx = cx + d4x[k], ny = cy + d4y[k];
+                    if (nx >= 0 && nx < W && ny >= 0 && ny < H) {
+                        int nr = region_map[ny * W + nx];
+                        if (nr == 0) adj_bg = 1;
+                        else if (nr > 0) adj_fg = 1;
+                    }
+                }
+                if (adj_bg && !adj_fg) {
+                    region_map[i] = 0;
+                    ub_dist[i] = 1;
+                    queue[qt++] = i;
+                }
+            }
+            while (qh < qt) {
+                int cur = queue[qh++];
+                int cd = ub_dist[cur];
+                if (cd >= 8) continue;
+                int cx = cur % W, cy = cur / W;
+                for (int k = 0; k < 4; k++) {
+                    int nx = cx + d4x[k], ny = cy + d4y[k];
+                    if (nx < 0 || nx >= W || ny < 0 || ny >= H) continue;
+                    int ni = ny * W + nx;
+                    if (region_map[ni] != -1 || !user_barrier[ni] || is_ink[ni]) continue;
+                    int adj_fg = 0;
+                    for (int m = 0; m < 4; m++) {
+                        int mx = nx + d4x[m], my = ny + d4y[m];
+                        if (mx >= 0 && mx < W && my >= 0 && my < H && region_map[my * W + mx] > 0) {
+                            adj_fg = 1;
+                            break;
+                        }
+                    }
+                    if (!adj_fg) {
+                        region_map[ni] = 0;
+                        ub_dist[ni] = cd + 1;
+                        queue[qt++] = ni;
+                    }
+                }
+            }
+            free(ub_dist);
         }
     }
 
@@ -1103,14 +1314,14 @@ void cf_warped_overlap(
         int y4 = y >> 2; if (y4 >= H4) y4 = H4 - 1;
         for (int x = 0; x < W; x += 2) {
             int r = rm_a[y * W + x];
-            if (r <= 0 || r >= n_a) continue;
+            if (r < 0 || r >= n_a) continue;
             int x4 = x >> 2; if (x4 >= W4) x4 = W4 - 1;
             int idx4 = y4 * W4 + x4;
             int tx = (int)lroundf((float)x + flow_x[idx4] * 4.0f);
             int ty = (int)lroundf((float)y + flow_y[idx4] * 4.0f);
-    if (tx >= 0 && tx < W && ty >= 0 && ty < H) {
+            if (tx >= 0 && tx < W && ty >= 0 && ty < H) {
                 int s = rm_b[ty * W + tx];
-                if (s >= 0 && s < n_b) overlap[r * n_b + s]++;
+                if (s >= 0 && s < n_b && (r > 0 || s > 0)) overlap[r * n_b + s]++;
             }
         }
     }
@@ -1368,6 +1579,149 @@ void cf_compute_cel_shadow(
     }
 
     free(bmask); free(d_sq); free(phi_a); free(phi_b); free(tmp_i32); free(loc_max);
+#ifdef __wasm__
+    cf_heap_ptr = saved_hp;
+#endif
+}
+
+/* Anime kage-sen (colored shadow/highlight trace line) extraction & black ink separation.
+ * Separates chromatic red(1)/blue(2)/green(3) guide lines from black main ink while preserving
+ * black T-junction crossings and stripping anti-aliased colored fringes from main_ink_alpha.
+ */
+void cf_extract_kage_sen(
+    const uint8_t *rgba,
+    uint8_t *main_ink_alpha,
+    uint8_t *wall_alpha,
+    uint8_t *is_wall,
+    uint8_t *kage_type,
+    int W,
+    int H,
+    int ink_threshold,
+    int chroma_thresh,
+    int kage_mask_flags
+) {
+    if (!rgba || !main_ink_alpha || !wall_alpha || !is_wall || !kage_type || !cf_dims_ok(W, H)) return;
+#ifdef __wasm__
+    uintptr_t saved_hp = cf_heap_ptr;
+#endif
+    int N = W * H;
+    if (chroma_thresh < 12) chroma_thresh = 12;
+    if (chroma_thresh > 220) chroma_thresh = 220;
+    if (ink_threshold < 8) ink_threshold = 8;
+    if (ink_threshold > 250) ink_threshold = 250;
+
+    uint8_t *chroma_buf = (uint8_t *)malloc((size_t)N);
+    uint8_t *black_buf = (uint8_t *)malloc((size_t)N);
+    uint8_t *hue_buf = (uint8_t *)calloc((size_t)N, 1);
+    uint8_t *kage_seed = (uint8_t *)calloc((size_t)N, 1);
+    if (!chroma_buf || !black_buf || !hue_buf || !kage_seed) {
+        free(chroma_buf); free(black_buf); free(hue_buf); free(kage_seed);
+#ifdef __wasm__
+        cf_heap_ptr = saved_hp;
+#endif
+        return;
+    }
+
+    for (int i = 0; i < N; i++) {
+        int a = (int)rgba[i * 4 + 3];
+        int inv_a = 255 - a;
+        int r = (rgba[i * 4 + 0] * a + 255 * inv_a + 127) / 255;
+        int g = (rgba[i * 4 + 1] * a + 255 * inv_a + 127) / 255;
+        int b = (rgba[i * 4 + 2] * a + 255 * inv_a + 127) / 255;
+
+        int cmax = r > g ? (r > b ? r : b) : (g > b ? g : b);
+        int cmin = r < g ? (r < b ? r : b) : (g < b ? g : b);
+        int chroma = cmax - cmin;
+        int black_den = 255 - cmax;
+        int lum = (77 * r + 150 * g + 29 * b + 128) >> 8;
+        int achrom = 255 - lum;
+        if (achrom < 0) achrom = 0;
+        if (achrom > 255) achrom = 255;
+
+        chroma_buf[i] = (uint8_t)chroma;
+        black_buf[i] = (uint8_t)black_den;
+
+        int raw_ch = 0;
+        if (chroma >= 12) {
+            if (r > g && r >= b) {
+                raw_ch = 1; /* RED */
+            } else if (b >= r && b >= g) {
+                raw_ch = 2; /* BLUE / CYAN */
+            } else {
+                raw_ch = 3; /* GREEN / YELLOW-GREEN */
+            }
+            hue_buf[i] = (uint8_t)raw_ch;
+        }
+        int ch = (chroma >= chroma_thresh) ? raw_ch : 0;
+        int enabled = (ch > 0) && ((kage_mask_flags & (1 << (ch - 1))) != 0);
+
+        if (enabled && chroma * 2 >= black_den) {
+            /* Chromatic kage-sen pixel: acts as barrier wall, erased cleanly from main ink */
+            int wa = chroma > achrom ? chroma : achrom;
+            kage_type[i] = (uint8_t)ch;
+            kage_seed[i] = 1;
+            main_ink_alpha[i] = 0;
+            wall_alpha[i] = (uint8_t)wa;
+            is_wall[i] = (wa >= ink_threshold || chroma >= chroma_thresh + 24) ? 1 : 0;
+        } else if (enabled && chroma * 2 < black_den) {
+            /* Dark T-junction intersection where colored trace line crosses black main ink */
+            kage_type[i] = 0;
+            main_ink_alpha[i] = (uint8_t)black_den;
+            wall_alpha[i] = (uint8_t)achrom;
+            is_wall[i] = (black_den >= ink_threshold || achrom >= ink_threshold) ? 1 : 0;
+        } else {
+            /* Neutral black ink / white paper / disabled chromatic channel */
+            kage_type[i] = 0;
+            main_ink_alpha[i] = (uint8_t)achrom;
+            wall_alpha[i] = (uint8_t)achrom;
+            is_wall[i] = (achrom >= ink_threshold) ? 1 : 0;
+        }
+    }
+
+    /* 2-ring anti-aliased fringe suppression around detected kage-sen strokes:
+     * strips faint pink/cyan/pastel AA pixels matching enabled kage-sen channels only.
+     */
+    const int d8x[8] = {0, 1, 1, 1, 0, -1, -1, -1};
+    const int d8y[8] = {-1, -1, 0, 1, 1, 1, 0, -1};
+    uint8_t *ring_next = (uint8_t *)malloc((size_t)N);
+    if (ring_next) {
+        for (int pass = 0; pass < 2; pass++) {
+            memcpy(ring_next, kage_seed, (size_t)N);
+            for (int y = 0; y < H; y++) {
+                int row = y * W;
+                for (int x = 0; x < W; x++) {
+                    int i = row + x;
+                    if (kage_seed[i]) continue;
+                    int chv = (int)chroma_buf[i];
+                    if (chv < 12) continue;
+                    int hch = (int)hue_buf[i];
+                    if (hch <= 0 || ((kage_mask_flags & (1 << (hch - 1))) == 0)) continue;
+                    if ((int)black_buf[i] > chv * 2) continue;
+                    int adj = 0;
+                    for (int k = 0; k < 8; k++) {
+                        int nx = x + d8x[k], ny = y + d8y[k];
+                        if (nx >= 0 && nx < W && ny >= 0 && ny < H && kage_seed[ny * W + nx]) {
+                            adj = 1;
+                            break;
+                        }
+                    }
+                    if (adj) {
+                        main_ink_alpha[i] = 0;
+                        ring_next[i] = 1;
+                    }
+                }
+            }
+            memcpy(kage_seed, ring_next, (size_t)N);
+        }
+    }
+
+    apply_ridge_hysteresis(wall_alpha, is_wall, W, H, ink_threshold);
+
+    free(ring_next);
+    free(kage_seed);
+    free(hue_buf);
+    free(black_buf);
+    free(chroma_buf);
 #ifdef __wasm__
     cf_heap_ptr = saved_hp;
 #endif

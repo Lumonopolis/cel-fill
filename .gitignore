@@ -12,3 +12,5 @@ dist/
 node_modules/
 bench/results/*.png
 bench/results/**/*.png
+plugins/krita-cel-fill/krita_cel_fill/_engine/
+plugins/blender-cel-fill/_engine/

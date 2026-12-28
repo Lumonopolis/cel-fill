@@ -103,9 +103,9 @@ def main() -> None:
         {"id": 7, "name": "Leather", "hex": "#8c5438"},
     ]
 
-    # 1. Ochy-Bala · Warrior (Scene 014/C, 12 clean acting frames, centered 16:10 hero crop)
+    # 1. Ochy-Bala · Warrior (Scene 014/C, 12 clean acting frames in production exposure order, centered 16:10 hero crop)
     p014 = sorted_tifs(repo, "project/scenes/014/extras/C.")
-    idx014 = [0, 3, 5, 8, 10, 12, 14, 16, 18, 20, 25, 27]
+    idx014 = [0, 3, 5, 10, 8, 12, 14, 16, 18, 20, 25, 27]
     f014: list[np.ndarray] = []
     for i in idx014:
         g = load_rgba_on_white(p014[i])

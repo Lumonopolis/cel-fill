@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-from .core import analyze_shot, propagate_labels
+from .core import analyze_shot, analyze_shot_rgba, auto_seed_kage_regions, propagate_labels
 from .exporters import (
     CelShadowOptions,
     Swatch,
@@ -81,10 +81,22 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--shadow-width", type=float, default=12.0, help="Cel-shadow band width in px (default: 12)")
     ap.add_argument("--shadow-opacity", type=float, default=0.42, help="Cel-shadow multiply opacity 0..1 (default: 0.42)")
     ap.add_argument("--shadow-tint", type=str, default="#584c7a", help="Cel-shadow multiply tint hex (default: #584c7a)")
+    ap.add_argument("--kage-sen", action="store_true", help="Detect & absorb anime red/blue/green shadow/highlight trace lines")
+    ap.add_argument("--auto-shade-kage", action="store_true", help="Auto-derive highlight/shadow swatches inside unpainted kage-sen pockets")
+    ap.add_argument("--chroma-thresh", type=int, default=42, help="Chroma threshold (12..220) for colored kage-sen trace lines (default: 42)")
     args = ap.parse_args(argv)
 
+    if not args.frames_dir.is_dir():
+        print(f"Frames directory not found: {args.frames_dir}", file=sys.stderr)
+        return 2
+    if not args.seed.is_file():
+        print(f"Seed image file not found: {args.seed}", file=sys.stderr)
+        return 2
     if not (0 <= args.gap <= 64):
         print(f"Invalid --gap {args.gap}: must be in 0..64", file=sys.stderr)
+        return 2
+    if not (12 <= args.chroma_thresh <= 220):
+        print(f"Invalid --chroma-thresh {args.chroma_thresh}: must be in 12..220", file=sys.stderr)
         return 2
     if args.fps < 1:
         print(f"Invalid --fps {args.fps}: must be >= 1", file=sys.stderr)
@@ -114,16 +126,28 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Invalid --frame {args.frame}: must be in 0..{len(frame_paths) - 1}", file=sys.stderr)
         return 2
 
-    grays = [load_line_frame_gray(p) for p in frame_paths]
-    ref_shape = grays[0].shape
-    for p, g in zip(frame_paths[1:], grays[1:]):
-        if g.shape != ref_shape:
-            print(
-                f"Frame size mismatch: {p.name} is {g.shape[1]}x{g.shape[0]}, "
-                f"expected {ref_shape[1]}x{ref_shape[0]} (matching {frame_paths[0].name}).",
-                file=sys.stderr,
-            )
-            return 2
+    if args.kage_sen or args.auto_shade_kage:
+        rgbas = [np.asarray(Image.open(p).convert("RGBA"), dtype=np.uint8) for p in frame_paths]
+        ref_shape = rgbas[0].shape[:2]
+        for p, arr in zip(frame_paths[1:], rgbas[1:]):
+            if arr.shape[:2] != ref_shape:
+                print(
+                    f"Frame size mismatch: {p.name} is {arr.shape[1]}x{arr.shape[0]}, "
+                    f"expected {ref_shape[1]}x{ref_shape[0]} (matching {frame_paths[0].name}).",
+                    file=sys.stderr,
+                )
+                return 2
+    else:
+        grays = [load_line_frame_gray(p) for p in frame_paths]
+        ref_shape = grays[0].shape
+        for p, g in zip(frame_paths[1:], grays[1:]):
+            if g.shape != ref_shape:
+                print(
+                    f"Frame size mismatch: {p.name} is {g.shape[1]}x{g.shape[0]}, "
+                    f"expected {ref_shape[1]}x{ref_shape[0]} (matching {frame_paths[0].name}).",
+                    file=sys.stderr,
+                )
+                return 2
 
     seed_rgba = np.asarray(Image.open(args.seed).convert("RGBA"), dtype=np.uint8)
     if seed_rgba.shape[:2] != ref_shape:
@@ -134,10 +158,19 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 2
 
-    cache = analyze_shot(grays, max_gap_px=args.gap)
+    if args.kage_sen or args.auto_shade_kage:
+        cache = analyze_shot_rgba(
+            rgbas, max_gap_px=args.gap, chroma_thresh=args.chroma_thresh, absorb_kage_sen=True
+        )
+        n_frames = len(rgbas)
+    else:
+        cache = analyze_shot(grays, max_gap_px=args.gap)
+        n_frames = len(grays)
     palette_map: dict[tuple[int, int, int], int] = {}
     swatches: list[Swatch] = []
     seeds0 = extract_seeds_from_flat_rgba(cache.frames[0].region_map, cache.frames[0].n_regions, seed_rgba, palette_map, swatches)
+    if args.auto_shade_kage:
+        seeds0, swatches = auto_seed_kage_regions(cache.frames[0], seeds0, swatches)
     result = propagate_labels(cache, {0: seeds0})
 
     cel_shadow = None
@@ -167,7 +200,7 @@ def main(argv: list[str] | None = None) -> int:
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_bytes(data)
-    print(f"Wrote {args.out} ({len(data)} bytes, {len(grays)} frames, {len(swatches)} colors)")
+    print(f"Wrote {args.out} ({len(data)} bytes, {n_frames} frames, {len(swatches)} colors)")
     return 0
 
 

@@ -397,29 +397,69 @@ function bridgeGapsInternal(isInk, W, H, maxGapPx) {
                 let cy = y;
                 let px = -1;
                 let py = -1;
+                let sxSkip = -1;
+                let sySkip = -1;
                 let tlen = 0;
                 traceX[tlen] = cx;
                 traceY[tlen] = cy;
                 tlen++;
                 for (let s = 0; s < 10; s++) {
-                    let nx = -1;
-                    let ny = -1;
+                    let c0x = -1;
+                    let c0y = -1;
+                    let c1x = -1;
+                    let c1y = -1;
                     let cnt = 0;
                     for (let k = 0; k < 8; k++) {
                         const tx = cx + d8x[k];
                         const ty = cy + d8y[k];
-                        if (tx === px && ty === py)
+                        if ((tx === px && ty === py) || (tx === sxSkip && ty === sySkip))
                             continue;
                         if (tx < 0 || tx >= W || ty < 0 || ty >= H)
                             continue;
                         if (skel[ty * W + tx]) {
-                            nx = tx;
-                            ny = ty;
+                            if (cnt === 0) {
+                                c0x = tx;
+                                c0y = ty;
+                            }
+                            else if (cnt === 1) {
+                                c1x = tx;
+                                c1y = ty;
+                            }
                             cnt++;
                         }
                     }
                     if (cnt === 0)
                         break;
+                    let nx = c0x;
+                    let ny = c0y;
+                    let isBranch = false;
+                    if (cnt === 1) {
+                        sxSkip = -1;
+                        sySkip = -1;
+                    }
+                    else if (cnt === 2 && Math.abs(c0x - c1x) + Math.abs(c0y - c1y) === 1) {
+                        const d0 = Math.abs(c0x - cx) + Math.abs(c0y - cy);
+                        const d1 = Math.abs(c1x - cx) + Math.abs(c1y - cy);
+                        if (d0 >= d1) {
+                            nx = c0x;
+                            ny = c0y;
+                            sxSkip = c1x;
+                            sySkip = c1y;
+                        }
+                        else {
+                            nx = c1x;
+                            ny = c1y;
+                            sxSkip = c0x;
+                            sySkip = c0y;
+                        }
+                    }
+                    else {
+                        isBranch = true;
+                        if (tlen >= 2)
+                            break;
+                        sxSkip = -1;
+                        sySkip = -1;
+                    }
                     px = cx;
                     py = cy;
                     cx = nx;
@@ -427,7 +467,7 @@ function bridgeGapsInternal(isInk, W, H, maxGapPx) {
                     traceX[tlen] = cx;
                     traceY[tlen] = cy;
                     tlen++;
-                    if (cnt > 1)
+                    if (isBranch)
                         break;
                 }
                 const ref = tlen > 1 ? tlen - 1 : 0;
@@ -495,9 +535,10 @@ function bridgeGapsInternal(isInk, W, H, maxGapPx) {
         }
     }
     const rayMax = maxGapPx + 4;
+    const interiorRayMax = rayMax < 10 ? rayMax : 10;
     for (let i = 0; i < eps.length; i++) {
         const ei = eps[i];
-        if (ei.used || ei.compLen <= 7)
+        if (ei.used || ei.compLen <= 5)
             continue;
         let hitX = -1;
         let hitY = -1;
@@ -527,11 +568,13 @@ function bridgeGapsInternal(isInk, W, H, maxGapPx) {
                 leftInk = true;
             }
             else if (leftInk) {
-                hitX = rx;
-                hitY = ry;
+                if (step <= interiorRayMax) {
+                    hitX = rx;
+                    hitY = ry;
+                }
                 break;
             }
-            if (leftInk) {
+            if (leftInk && step <= interiorRayMax) {
                 const px = Math.fround(-ei.ty);
                 const py = ei.tx;
                 const latMax = Math.fround(Math.fround(0.38) * step) | 0;
@@ -696,7 +739,171 @@ export function segmentFrame(isInk, inkAlpha, W, H, maxGapPx = 8, sliverMaxArea 
             }
         }
     }
+    // Step 3a: Core interior region labeling (edt_sq >= 2) splits 1-px grazing pinholes
     let nextId = 1;
+    for (let i = 0; i < N; i++) {
+        if (wall[i] || regionMap[i] !== -1 || edtSqOut[i] < 2)
+            continue;
+        const rid = nextId++;
+        qh = 0;
+        qt = 0;
+        regionMap[i] = rid;
+        queue[qt++] = i;
+        while (qh < qt) {
+            const cur = queue[qh++];
+            const cy = (cur / W) | 0;
+            const cx = cur - cy * W;
+            for (let k = 0; k < 4; k++) {
+                const nx = cx + d4x[k];
+                const ny = cy + d4y[k];
+                if (nx < 0 || nx >= W || ny < 0 || ny >= H)
+                    continue;
+                const ni = ny * W + nx;
+                if (!wall[ni] && regionMap[ni] === -1 && edtSqOut[ni] >= 2) {
+                    regionMap[ni] = rid;
+                    queue[qt++] = ni;
+                }
+            }
+        }
+    }
+    // Step 3b: Geodesic watershed from core regions into adjacent edt_sq == 1 rims & pinch throats
+    qh = 0;
+    qt = 0;
+    for (let i = 0; i < N; i++) {
+        if (regionMap[i] <= 0)
+            continue;
+        const cy = (i / W) | 0;
+        const cx = i - cy * W;
+        for (let k = 0; k < 4; k++) {
+            const nx = cx + d4x[k];
+            const ny = cy + d4y[k];
+            if (nx >= 0 && nx < W && ny >= 0 && ny < H) {
+                const ni = ny * W + nx;
+                if (!wall[ni] && regionMap[ni] === -1) {
+                    queue[qt++] = i;
+                    break;
+                }
+            }
+        }
+    }
+    while (qh < qt) {
+        const cur = queue[qh++];
+        const r = regionMap[cur];
+        const cy = (cur / W) | 0;
+        const cx = cur - cy * W;
+        for (let k = 0; k < 4; k++) {
+            const nx = cx + d4x[k];
+            const ny = cy + d4y[k];
+            if (nx < 0 || nx >= W || ny < 0 || ny >= H)
+                continue;
+            const ni = ny * W + nx;
+            if (!wall[ni] && regionMap[ni] === -1) {
+                regionMap[ni] = r;
+                queue[qt++] = ni;
+            }
+        }
+    }
+    // Merge narrow-ribbon splits across !wall pinholes (only split substantial rooms)
+    if (nextId > 1) {
+        const rCnt = new Int32Array(nextId);
+        const rMaxE = new Int32Array(nextId);
+        const rBdr = new Uint8Array(nextId);
+        const uf = new Int32Array(nextId);
+        const remap = new Int32Array(nextId);
+        for (let r = 0; r < nextId; r++)
+            uf[r] = r;
+        for (let i = 0; i < N; i++) {
+            const r = regionMap[i];
+            if (r <= 0)
+                continue;
+            rCnt[r]++;
+            if (edtSqOut[i] > rMaxE[r])
+                rMaxE[r] = edtSqOut[i];
+            const cy = (i / W) | 0;
+            const cx = i - cy * W;
+            if (cx === 0 || cx === Wm1 || cy === 0 || cy === Hm1)
+                rBdr[r] = 1;
+        }
+        for (let y = 0; y < H; y++) {
+            const row = y * W;
+            for (let x = 0; x < W; x++) {
+                const i = row + x;
+                if (wall[i])
+                    continue;
+                const r1 = regionMap[i];
+                if (r1 <= 0)
+                    continue;
+                for (let k = 0; k < 2; k++) {
+                    const ni = k === 0 ? (x + 1 < W ? i + 1 : -1) : y + 1 < H ? i + W : -1;
+                    if (ni < 0 || wall[ni])
+                        continue;
+                    const r2 = regionMap[ni];
+                    if (r2 <= 0 || r2 === r1)
+                        continue;
+                    let a = r1;
+                    while (uf[a] !== a)
+                        a = uf[a];
+                    let b = r2;
+                    while (uf[b] !== b)
+                        b = uf[b];
+                    if (a === b)
+                        continue;
+                    const minE = rMaxE[a] < rMaxE[b] ? rMaxE[a] : rMaxE[b];
+                    const minC = rCnt[a] < rCnt[b] ? rCnt[a] : rCnt[b];
+                    if (minE < 9 || minC < 160) {
+                        if (a > b) {
+                            const t = a;
+                            a = b;
+                            b = t;
+                        }
+                        uf[b] = a;
+                        rCnt[a] = rCnt[a] + rCnt[b];
+                        if (rMaxE[b] > rMaxE[a])
+                            rMaxE[a] = rMaxE[b];
+                        rBdr[a] = rBdr[a] | rBdr[b];
+                    }
+                }
+            }
+        }
+        for (let r = 1; r < nextId; r++) {
+            let root = r;
+            while (uf[root] !== root)
+                root = uf[root];
+            uf[r] = root;
+        }
+        for (let i = 0; i < N; i++) {
+            const r = regionMap[i];
+            if (r > 0)
+                regionMap[i] = uf[r];
+        }
+        for (let r = 1; r < nextId; r++) {
+            if (uf[r] !== r) {
+                rCnt[r] = 0;
+                rMaxE[r] = 0;
+            }
+        }
+        remap[0] = 0;
+        let kept = 1;
+        for (let r = 1; r < nextId; r++) {
+            if (rCnt[r] === 0 ||
+                (rCnt[r] <= sliverMaxArea && rMaxE[r] <= 2) ||
+                (rBdr[r] && rCnt[r] <= 16)) {
+                remap[r] = -1;
+            }
+            else {
+                remap[r] = kept++;
+            }
+        }
+        if (kept < nextId) {
+            for (let i = 0; i < N; i++) {
+                const r = regionMap[i];
+                if (r > 0)
+                    regionMap[i] = remap[r];
+            }
+            nextId = kept;
+        }
+    }
+    // Step 3c: Detached thin strands (max_edt == 1 everywhere) + micro-sliver absorption
     for (let i = 0; i < N; i++) {
         if (wall[i] || regionMap[i] !== -1)
             continue;
@@ -731,6 +938,67 @@ export function segmentFrame(isInk, inkAlpha, W, H, maxGapPx = 8, sliverMaxArea 
             for (let k = 0; k < qt; k++)
                 regionMap[queue[k]] = -1;
             nextId--;
+        }
+    }
+    // Step 4a: Exterior-facing non-ink user barriers stay transparent (r == 0) while preserving 1-px inner seams
+    if (hasUb) {
+        const ubDist = new Int32Array(N);
+        qh = 0;
+        qt = 0;
+        for (let i = 0; i < N; i++) {
+            if (regionMap[i] !== -1 || !userBarrier[i] || isInk[i])
+                continue;
+            const cy = (i / W) | 0;
+            const cx = i - cy * W;
+            let adjBg = false;
+            let adjFg = false;
+            for (let k = 0; k < 4; k++) {
+                const nx = cx + d4x[k];
+                const ny = cy + d4y[k];
+                if (nx >= 0 && nx < W && ny >= 0 && ny < H) {
+                    const nr = regionMap[ny * W + nx];
+                    if (nr === 0)
+                        adjBg = true;
+                    else if (nr > 0)
+                        adjFg = true;
+                }
+            }
+            if (adjBg && !adjFg) {
+                regionMap[i] = 0;
+                ubDist[i] = 1;
+                queue[qt++] = i;
+            }
+        }
+        while (qh < qt) {
+            const cur = queue[qh++];
+            const cd = ubDist[cur];
+            if (cd >= 8)
+                continue;
+            const cy = (cur / W) | 0;
+            const cx = cur - cy * W;
+            for (let k = 0; k < 4; k++) {
+                const nx = cx + d4x[k];
+                const ny = cy + d4y[k];
+                if (nx < 0 || nx >= W || ny < 0 || ny >= H)
+                    continue;
+                const ni = ny * W + nx;
+                if (regionMap[ni] !== -1 || !userBarrier[ni] || isInk[ni])
+                    continue;
+                let adjFg = false;
+                for (let m = 0; m < 4; m++) {
+                    const mx = nx + d4x[m];
+                    const my = ny + d4y[m];
+                    if (mx >= 0 && mx < W && my >= 0 && my < H && regionMap[my * W + mx] > 0) {
+                        adjFg = true;
+                        break;
+                    }
+                }
+                if (!adjFg) {
+                    regionMap[ni] = 0;
+                    ubDist[ni] = cd + 1;
+                    queue[qt++] = ni;
+                }
+            }
         }
     }
     qh = 0;
@@ -1138,7 +1406,7 @@ export function warpedOverlap(rmA, rmB, flowX, flowY, W, H, nA, nB) {
         const y4 = y >> 2 >= H4 ? H4 - 1 : y >> 2;
         for (let x = 0; x < W; x += 2) {
             const r = rmA[y * W + x];
-            if (r <= 0 || r >= nA)
+            if (r < 0 || r >= nA)
                 continue;
             const x4 = x >> 2 >= W4 ? W4 - 1 : x >> 2;
             const idx4 = y4 * W4 + x4;
@@ -1146,7 +1414,7 @@ export function warpedOverlap(rmA, rmB, flowX, flowY, W, H, nA, nB) {
             const ty = lroundf(Math.fround(y + Math.fround(flowY[idx4] * 4.0)));
             if (tx >= 0 && tx < W && ty >= 0 && ty < H) {
                 const s = rmB[ty * W + tx];
-                if (s >= 0 && s < nB)
+                if (s >= 0 && s < nB && (r > 0 || s > 0))
                     overlap[r * nB + s]++;
             }
         }
@@ -1477,4 +1745,118 @@ export function computeCelShadowTs(labels, W, H, lightX = -0.70710678, lightY = 
         }
     }
     return shadowOut;
+}
+export function extractKageSenTs(rgba, W, H, inkThreshold = 96, chromaThresh = 42, kageMaskFlags = 7) {
+    const validDims = W > 0 && H > 0 && W <= 30000 && H <= 30000 && W * H <= 67108864;
+    const N = validDims ? W * H : 0;
+    const mainInkAlpha = new Uint8Array(N);
+    const wallAlpha = new Uint8Array(N);
+    const isWall = new Uint8Array(N);
+    const kageType = new Uint8Array(N);
+    if (!validDims || rgba.length < N * 4) {
+        return { mainInkAlpha, wallAlpha, isWall, kageType };
+    }
+    let ct = chromaThresh | 0;
+    if (ct < 12)
+        ct = 12;
+    if (ct > 220)
+        ct = 220;
+    let it = inkThreshold | 0;
+    if (it < 8)
+        it = 8;
+    if (it > 250)
+        it = 250;
+    const chromaBuf = new Uint8Array(N);
+    const blackBuf = new Uint8Array(N);
+    const hueBuf = new Uint8Array(N);
+    const kageSeed = new Uint8Array(N);
+    for (let i = 0; i < N; i++) {
+        const a = rgba[i * 4 + 3];
+        const invA = 255 - a;
+        const r = ((rgba[i * 4 + 0] * a + 255 * invA + 127) / 255) | 0;
+        const g = ((rgba[i * 4 + 1] * a + 255 * invA + 127) / 255) | 0;
+        const b = ((rgba[i * 4 + 2] * a + 255 * invA + 127) / 255) | 0;
+        const cmax = r > g ? (r > b ? r : b) : g > b ? g : b;
+        const cmin = r < g ? (r < b ? r : b) : g < b ? g : b;
+        const chroma = cmax - cmin;
+        const blackDen = 255 - cmax;
+        const lum = (77 * r + 150 * g + 29 * b + 128) >> 8;
+        let achrom = 255 - lum;
+        if (achrom < 0)
+            achrom = 0;
+        if (achrom > 255)
+            achrom = 255;
+        chromaBuf[i] = chroma;
+        blackBuf[i] = blackDen;
+        let rawCh = 0;
+        if (chroma >= 12) {
+            if (r > g && r >= b)
+                rawCh = 1;
+            else if (b >= r && b >= g)
+                rawCh = 2;
+            else
+                rawCh = 3;
+            hueBuf[i] = rawCh;
+        }
+        const ch = chroma >= ct ? rawCh : 0;
+        const enabled = ch > 0 && (kageMaskFlags & (1 << (ch - 1))) !== 0;
+        if (enabled && chroma * 2 >= blackDen) {
+            const wa = chroma > achrom ? chroma : achrom;
+            kageType[i] = ch;
+            kageSeed[i] = 1;
+            mainInkAlpha[i] = 0;
+            wallAlpha[i] = wa;
+            isWall[i] = wa >= it || chroma >= ct + 24 ? 1 : 0;
+        }
+        else if (enabled && chroma * 2 < blackDen) {
+            kageType[i] = 0;
+            mainInkAlpha[i] = blackDen;
+            wallAlpha[i] = achrom;
+            isWall[i] = blackDen >= it || achrom >= it ? 1 : 0;
+        }
+        else {
+            kageType[i] = 0;
+            mainInkAlpha[i] = achrom;
+            wallAlpha[i] = achrom;
+            isWall[i] = achrom >= it ? 1 : 0;
+        }
+    }
+    const d8x = [0, 1, 1, 1, 0, -1, -1, -1];
+    const d8y = [-1, -1, 0, 1, 1, 1, 0, -1];
+    const ringNext = new Uint8Array(N);
+    for (let pass = 0; pass < 2; pass++) {
+        ringNext.set(kageSeed);
+        for (let y = 0; y < H; y++) {
+            const row = y * W;
+            for (let x = 0; x < W; x++) {
+                const i = row + x;
+                if (kageSeed[i])
+                    continue;
+                const chv = chromaBuf[i];
+                if (chv < 12)
+                    continue;
+                const hch = hueBuf[i];
+                if (hch <= 0 || (kageMaskFlags & (1 << (hch - 1))) === 0)
+                    continue;
+                if (blackBuf[i] > chv * 2)
+                    continue;
+                let adj = 0;
+                for (let k = 0; k < 8; k++) {
+                    const nx = x + d8x[k];
+                    const ny = y + d8y[k];
+                    if (nx >= 0 && nx < W && ny >= 0 && ny < H && kageSeed[ny * W + nx]) {
+                        adj = 1;
+                        break;
+                    }
+                }
+                if (adj) {
+                    mainInkAlpha[i] = 0;
+                    ringNext[i] = 1;
+                }
+            }
+        }
+        kageSeed.set(ringNext);
+    }
+    applyRidgeHysteresis(wallAlpha, isWall, W, H, it);
+    return { mainInkAlpha, wallAlpha, isWall, kageType };
 }

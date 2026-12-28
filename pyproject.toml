@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cel-fill"
-version = "0.3.0"
-description = "Flat-color auto-fill, gap closing, cel shadows, and cross-frame propagation for 2D hand-drawn animation"
+version = "0.4.0"
+description = "Zero-ML deterministic 2D cel animation flat-color gap-closing and cross-frame region propagation"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -26,6 +26,7 @@ classifiers = [
     "Intended Audience :: Developers",
     "Operating System :: MacOS",
     "Operating System :: POSIX :: Linux",
+    "Operating System :: Microsoft :: Windows",
     "Programming Language :: C",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.10",

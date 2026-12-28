@@ -1,7 +1,7 @@
 {
   "name": "cel-fill-core",
-  "version": "0.3.0",
-  "description": "Flat-color auto-fill, gap closing, cel shadows, and cross-frame propagation engine for 2D animation (33.4 KiB WASM kernel + pure TypeScript).",
+  "version": "0.4.0",
+  "description": "Zero-ML deterministic 2D cel animation flat-color gap-closing and cross-frame region propagation engine",
   "author": "Lumonopolis",
   "license": "MIT",
   "homepage": "https://lumonopolis.github.io/cel-fill/",
@@ -45,7 +45,7 @@
   "scripts": {
     "build": "tsc && cp src/cel_fill_accel.wasm dist/cel_fill_accel.wasm",
     "prepack": "npm run build",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.tests.json",
     "test": "node --experimental-strip-types --test tests/*.test.ts"
   }
 }

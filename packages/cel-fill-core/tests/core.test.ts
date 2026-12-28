@@ -3,9 +3,12 @@ import assert from "node:assert/strict";
 import {
   analyzeFrame,
   analyzeShot,
+  analyzeShotRgba,
+  autoSeedKageRegions,
   computeCelShadow,
   exportLayeredPsd,
   exportPsdSequenceZip,
+  extractKageSen,
   initWasm,
   propagateLabels,
   rasterizeBarrierStrokes,
@@ -274,4 +277,108 @@ test("audit regressions: float32 overflow 1e40 parity, NaN barrier/opacity safet
   // I1: updateFrameInShot on T>1 preserves shot-level maxGapPx
   const cUpd = updateFrameInShot(c, 0, g, { maxGapPx: 2, backend: "wasm" });
   assert.equal(cUpd.maxGapPx, 6);
+});
+
+test("anime kage-sen R/B/G extraction, cyan barrier sealing, and autoSeedKageRegions match WASM <-> TS bit-for-bit", async () => {
+  await initWasm();
+  const W = 96;
+  const H = 80;
+  const frames: Uint8Array[] = [];
+  for (let t = 0; t < 2; t++) {
+    const rgba = new Uint8Array(W * H * 4).fill(255);
+    const ox = t * 6;
+    const put = (x: number, y: number, r: number, g: number, b: number) => {
+      if (x < 0 || x >= W || y < 0 || y >= H) return;
+      const o = (y * W + x) * 4;
+      rgba[o] = r;
+      rgba[o + 1] = g;
+      rgba[o + 2] = b;
+      rgba[o + 3] = 255;
+    };
+    // Black outer box [10+ox..74+ox, 10..68]
+    for (let x = 10 + ox; x <= 74 + ox; x++) {
+      for (let dy = 0; dy < 3; dy++) {
+        put(x, 10 + dy, 14, 14, 16);
+        put(x, 66 + dy, 14, 14, 16);
+      }
+    }
+    for (let y = 10; y <= 68; y++) {
+      for (let dx = 0; dx < 3; dx++) {
+        put(10 + ox + dx, y, 14, 14, 16);
+        put(72 + ox + dx, y, 14, 14, 16);
+      }
+    }
+    // High-luma cyan kage-sen shadow divider at x = 44+ox + red highlight at x = 24+ox + green deep-shadow inside blue
+    for (let y = 13; y <= 65; y++) {
+      for (let dx = 0; dx < 2; dx++) {
+        put(44 + ox + dx, y, 60, 235, 255);
+        put(24 + ox + dx, y, 255, 24, 24);
+      }
+    }
+    for (let x = 46 + ox; x <= 71 + ox; x++) {
+      for (let dy = 0; dy < 2; dy++) put(x, 42 + dy, 0, 215, 40);
+    }
+    frames.push(rgba);
+  }
+
+  const extWasm = extractKageSen(frames[0]!, W, H, { backend: "wasm" });
+  const extTs = extractKageSen(frames[0]!, W, H, { backend: "ts" });
+  assert.deepEqual(extWasm.mainInkAlpha, extTs.mainInkAlpha);
+  assert.deepEqual(extWasm.wallAlpha, extTs.wallAlpha);
+  assert.deepEqual(extWasm.isWall, extTs.isWall);
+  assert.deepEqual(extWasm.kageType, extTs.kageType);
+  assert.equal(extWasm.kageType[30 * W + 44], 2);
+  assert.equal(extWasm.isWall[30 * W + 44], 1);
+  assert.equal(extWasm.mainInkAlpha[30 * W + 44], 0);
+
+  const cWasm = analyzeShotRgba(frames, W, H, { maxGapPx: 6, absorbKageSen: true, backend: "wasm" });
+  const cTs = analyzeShotRgba(frames, W, H, { maxGapPx: 6, absorbKageSen: true, backend: "ts" });
+  assert.deepEqual(cWasm.frames[0]!.regionMap, cTs.frames[0]!.regionMap);
+  assert.deepEqual(cWasm.frames[1]!.regionMap, cTs.frames[1]!.regionMap);
+
+  const rLit = cWasm.frames[0]!.regionMap[35 * W + 34]!;
+  assert.ok(rLit > 0);
+  const autoW = autoSeedKageRegions(cWasm.frames[0]!, { [rLit]: 1 }, [{ id: 1, name: "Skin", hex: "#f6d4bc" }]);
+  const autoT = autoSeedKageRegions(cTs.frames[0]!, { [rLit]: 1 }, [{ id: 1, name: "Skin", hex: "#f6d4bc" }]);
+  assert.deepEqual(autoW, autoT);
+  const names = autoW.swatches.map((s) => s.name);
+  assert.ok(names.includes("Skin Highlight") && names.includes("Skin Shadow") && names.includes("Skin Deep Shadow"));
+
+  const resW = propagateLabels(cWasm, { 0: autoW.edits });
+  const resT = propagateLabels(cTs, { 0: autoT.edits });
+  assert.deepEqual(resW.renderAll(), resT.renderAll());
+
+  // Audit regressions:
+  // 1. kageMaskFlags=1 (red only) must NOT erase a blue stroke crossing near a red stroke
+  const cross = new Uint8Array(32 * 32 * 4).fill(255);
+  for (let i = 4; i < 28; i++) {
+    const oR = (16 * 32 + i) * 4;
+    cross[oR] = 255; cross[oR + 1] = 20; cross[oR + 2] = 20; cross[oR + 3] = 255;
+    const oB = (i * 32 + 16) * 4;
+    if (i !== 16) {
+      cross[oB] = 15; cross[oB + 1] = 40; cross[oB + 2] = 255; cross[oB + 3] = 255;
+    }
+  }
+  const cw = extractKageSen(cross, 32, 32, { kageMaskFlags: 1, backend: "wasm" });
+  const ct = extractKageSen(cross, 32, 32, { kageMaskFlags: 1, backend: "ts" });
+  assert.deepEqual(cw.mainInkAlpha, ct.mainInkAlpha);
+  assert.ok(cw.mainInkAlpha[15 * 32 + 16]! > 150, "Adjacent blue stroke must stay intact when only Red is enabled");
+  assert.equal(cw.mainInkAlpha[16 * 32 + 10], 0, "Enabled Red stroke must still vanish from main ink");
+
+  // 2. updateFrameInShot on RGBA preserves kageMap
+  const cUpd = updateFrameInShot(cWasm, 0, frames[0]!, { backend: "wasm" });
+  assert.ok(cUpd.frames[0]!.kageMap !== null);
+  assert.deepEqual(cUpd.frames[0]!.regionMap, cWasm.frames[0]!.regionMap);
+
+  // 3. Invalid negative / oversized dims in WASM must never crash or return stale memory
+  const badNeg = extractKageSen(new Uint8Array(16), -1, 4, { backend: "wasm" });
+  assert.equal(badNeg.mainInkAlpha.length, 0);
+  const badHuge = extractKageSen(new Uint8Array(16), 30001, 2, { backend: "wasm" });
+  assert.equal(badHuge.mainInkAlpha.length, 0);
+
+  // 4. deriveAnimeShadeHex half-up parity & invalid-hex safety
+  const edgeSw = autoSeedKageRegions(cWasm.frames[0]!, { [rLit]: 1 }, [{ id: 1, name: "Edge", hex: "#191919" }]).swatches;
+  assert.equal(edgeSw.find((s) => s.name === "Edge Shadow")?.hex, "#131214");
+  const badHexSw = autoSeedKageRegions(cWasm.frames[0]!, { [rLit]: 1 }, [{ id: 1, name: "Bad", hex: "nothex" }]).swatches;
+  assert.ok(!badHexSw.some((s) => s.hex.includes("NaN")));
 });

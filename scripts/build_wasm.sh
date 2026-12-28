@@ -1,7 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-CLANG="${CLANG:-$(command -v clang-23 || command -v /opt/homebrew/opt/llvm/bin/clang || command -v clang)}"
+CLANG="${CLANG:-$(command -v clang-23 || command -v /opt/homebrew/opt/llvm/bin/clang || command -v clang || true)}"
+if [ -z "$CLANG" ]; then
+  echo "Error: clang not found. Install LLVM clang (e.g. brew install llvm or apt install clang)." >&2
+  exit 1
+fi
 WASM_LD="${WASM_LD:-$(command -v wasm-ld || command -v /opt/homebrew/opt/lld/bin/wasm-ld || true)}"
 if [ -z "$WASM_LD" ]; then
   echo "Error: wasm-ld not found. Install LLVM lld (e.g. brew install lld or apt install lld)." >&2
@@ -23,6 +27,7 @@ trap 'rm -f "$OBJ"' EXIT
   --export=cf_wasm_alloc \
   --export=cf_edt_sq \
   --export=cf_extract_ink \
+  --export=cf_extract_kage_sen \
   --export=cf_segment_frame \
   --export=cf_segment_frame_barrier \
   --export=cf_compute_coarse_flow \

@@ -5,16 +5,21 @@ import hashlib
 import math
 import os
 import platform
+import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
 
 _LIB: ctypes.CDLL | None = None
+_LIB_LOCK = threading.Lock()
+_HEX_RE = re.compile(r"^(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$")
 
 
 def _pick_c_compiler() -> str:
@@ -32,6 +37,20 @@ def _pick_c_compiler() -> str:
     )
 
 
+def _is_safe_cache_dir(d: Path) -> bool:
+    try:
+        st = os.lstat(d)
+        if not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode):
+            return False
+        if hasattr(os, "getuid") and st.st_uid != os.getuid():
+            return False
+        if os.name != "nt" and (st.st_mode & 0o022) != 0:
+            return False
+        return os.access(d, os.W_OK)
+    except OSError:
+        return False
+
+
 def _accel_cache_dir() -> Path:
     candidates: list[Path] = []
     env_dir = os.environ.get("CEL_FILL_CACHE_DIR", "").strip()
@@ -42,67 +61,83 @@ def _accel_cache_dir() -> Path:
         candidates.append(Path(xdg) / "cel-fill")
     else:
         candidates.append(Path.home() / ".cache" / "cel-fill")
-    candidates.append(Path(tempfile.gettempdir()) / "cel-fill-cache")
+    uid_tag = f"-{os.getuid()}" if hasattr(os, "getuid") else ""
+    candidates.append(Path(tempfile.gettempdir()) / f"cel-fill-cache{uid_tag}")
     for d in candidates:
         try:
             d.mkdir(parents=True, exist_ok=True)
-            if os.access(d, os.W_OK):
+            if os.name != "nt":
+                try:
+                    os.chmod(d, 0o700)
+                except OSError:
+                    pass
+            if _is_safe_cache_dir(d):
                 return d
         except OSError:
             continue
-    return Path(tempfile.gettempdir())
+    return Path(tempfile.mkdtemp(prefix="cel-fill-cache-"))
 
 
 def _load_accel() -> ctypes.CDLL:
     global _LIB
     if _LIB is not None:
         return _LIB
-    here = Path(__file__).resolve().parent
-    src = here / "_accel.c"
-    compiler = _pick_c_compiler()
-    src_hash = hashlib.sha256(src.read_bytes()).hexdigest()[:12]
-    ext = ".dylib" if sys.platform == "darwin" else (".dll" if os.name == "nt" else ".so")
-    arch = platform.machine().lower() or "unknown"
-    cc_tag = Path(compiler).name
-    cache_dir = _accel_cache_dir()
-    so = cache_dir / f"_accel_{src_hash}_fp0_{sys.platform}_{arch}_{cc_tag}{ext}"
-    if not so.exists():
-        tmp_so = cache_dir / f"._accel_{src_hash}_{os.getpid()}{ext}"
-        cmd = [compiler, "-O3", "-ffp-contract=off", "-shared", "-std=c99", str(src), "-o", str(tmp_so)]
-        if os.name != "nt":
-            cmd.insert(4, "-fPIC")
-            cmd.append("-lm")
-        try:
-            subprocess.check_call(cmd)
-            os.replace(tmp_so, so)
-        except BaseException:
+    with _LIB_LOCK:
+        if _LIB is not None:
+            return _LIB
+        here = Path(__file__).resolve().parent
+        src = here / "_accel.c"
+        compiler = _pick_c_compiler()
+        src_hash = hashlib.sha256(src.read_bytes()).hexdigest()[:12]
+        ext = ".dylib" if sys.platform == "darwin" else (".dll" if os.name == "nt" else ".so")
+        arch = platform.machine().lower() or "unknown"
+        cc_tag = Path(compiler).name
+        cache_dir = _accel_cache_dir()
+        so = cache_dir / f"_accel_{src_hash}_fp0_{sys.platform}_{arch}_{cc_tag}{ext}"
+        if not so.exists():
+            tmp_so = cache_dir / f"._accel_{src_hash}_{os.getpid()}_{threading.get_ident()}{ext}"
+            cmd = [compiler, "-O3", "-ffp-contract=off", "-shared", "-std=c99", str(src), "-o", str(tmp_so)]
+            if os.name != "nt":
+                cmd.insert(4, "-fPIC")
+                cmd.append("-lm")
+            kwargs: dict = {}
+            if os.name == "nt":
+                kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
             try:
-                tmp_so.unlink(missing_ok=True)
-            except OSError:
-                pass
-            raise
-    lib = ctypes.CDLL(str(so))
-    u8p = ctypes.POINTER(ctypes.c_uint8)
-    i32p = ctypes.POINTER(ctypes.c_int32)
-    f32p = ctypes.POINTER(ctypes.c_float)
-    f64p = ctypes.POINTER(ctypes.c_double)
+                subprocess.check_call(cmd, stdin=subprocess.DEVNULL, **kwargs)
+                os.replace(tmp_so, so)
+            except BaseException:
+                try:
+                    tmp_so.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
+        lib = ctypes.CDLL(str(so))
+        u8p = ctypes.POINTER(ctypes.c_uint8)
+        i32p = ctypes.POINTER(ctypes.c_int32)
+        f32p = ctypes.POINTER(ctypes.c_float)
+        f64p = ctypes.POINTER(ctypes.c_double)
 
-    lib.cf_edt_sq.argtypes = [u8p, i32p, ctypes.c_int, ctypes.c_int]
-    lib.cf_extract_ink.argtypes = [u8p, u8p, u8p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
-    lib.cf_segment_frame.argtypes = [u8p, u8p, i32p, i32p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
-    lib.cf_segment_frame.restype = ctypes.c_int
-    lib.cf_segment_frame_barrier.argtypes = [u8p, u8p, u8p, i32p, i32p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
-    lib.cf_segment_frame_barrier.restype = ctypes.c_int
-    lib.cf_compute_coarse_flow.argtypes = [i32p, i32p, f32p, f32p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
-    lib.cf_region_stats_and_rag.argtypes = [i32p, ctypes.c_int, ctypes.c_int, ctypes.c_int, i32p, f64p, f64p, i32p, i32p, i32p]
-    lib.cf_warped_overlap.argtypes = [i32p, i32p, f32p, f32p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, i32p]
-    lib.cf_compute_cel_shadow.argtypes = [
-        i32p, ctypes.c_int, ctypes.c_int,
-        ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float,
-        u8p,
-    ]
-    _LIB = lib
-    return lib
+        lib.cf_edt_sq.argtypes = [u8p, i32p, ctypes.c_int, ctypes.c_int]
+        lib.cf_extract_ink.argtypes = [u8p, u8p, u8p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+        lib.cf_extract_kage_sen.argtypes = [
+            u8p, u8p, u8p, u8p, u8p,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ]
+        lib.cf_segment_frame.argtypes = [u8p, u8p, i32p, i32p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+        lib.cf_segment_frame.restype = ctypes.c_int
+        lib.cf_segment_frame_barrier.argtypes = [u8p, u8p, u8p, i32p, i32p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+        lib.cf_segment_frame_barrier.restype = ctypes.c_int
+        lib.cf_compute_coarse_flow.argtypes = [i32p, i32p, f32p, f32p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+        lib.cf_region_stats_and_rag.argtypes = [i32p, ctypes.c_int, ctypes.c_int, ctypes.c_int, i32p, f64p, f64p, i32p, i32p, i32p]
+        lib.cf_warped_overlap.argtypes = [i32p, i32p, f32p, f32p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, i32p]
+        lib.cf_compute_cel_shadow.argtypes = [
+            i32p, ctypes.c_int, ctypes.c_int,
+            ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float,
+            u8p,
+        ]
+        _LIB = lib
+        return lib
 
 
 def _hungarian(cost: list[list[float]]) -> list[int]:
@@ -217,6 +252,9 @@ class FrameAnalysis:
     n_fg_objects: int
     objects: list[ObjectInfo]
     regions: list[RegionInfo]
+    kage_map: np.ndarray | None = None
+    kage_border_channels: dict[tuple[int, int], int] = field(default_factory=dict)
+    open_areas: list[int] = field(default_factory=list)
 
 
 @dataclass
@@ -227,6 +265,7 @@ class TransitionEdge:
     iou: float
     recall_dst: float
     is_disocclusion: bool = False
+    recall_src: float = 0.0
 
 
 @dataclass
@@ -245,6 +284,9 @@ class ShotGraphCache:
     ink_threshold: int = 96
     denoise_mode: int = 1
     sliver_max_area: int = 24
+    absorb_kage_sen: bool = False
+    chroma_thresh: int = 42
+    kage_mask_flags: int = 7
 
 
 @dataclass
@@ -252,12 +294,49 @@ class PropagationResult:
     region_labels: list[np.ndarray]
     region_conf: list[np.ndarray]
     frames: list[FrameAnalysis] = field(repr=False, default_factory=list)
+    locked: list[np.ndarray] = field(repr=False, default_factory=list)
 
     def render_frame(self, t: int) -> np.ndarray:
         return self.region_labels[t][self.frames[t].region_map]
 
     def render_all(self) -> list[np.ndarray]:
         return [self.render_frame(t) for t in range(len(self.region_labels))]
+
+    def flagged_regions(self, threshold: float = 0.65, min_open_area: int | None = None) -> dict[int, list[int]]:
+        """Return {frame_idx: [region_ids...]} for unlocked regions below confidence threshold."""
+        if not self.frames:
+            return {}
+        if min_open_area is None:
+            W, H = self.frames[0].width, self.frames[0].height
+            min_open = max(16, int(math.floor(W * H * 0.00034 + 0.5)))
+        else:
+            min_open = max(0, int(min_open_area))
+        out: dict[int, list[int]] = {}
+        for t, rc in enumerate(self.region_conf):
+            fr = self.frames[t]
+            lk = self.locked[t] if t < len(self.locked) else None
+            oa = fr.open_areas if fr.open_areas else [ri.area for ri in fr.regions]
+            rids = [
+                r for r in range(1, len(rc))
+                if not (lk is not None and bool(lk[r]))
+                and float(rc[r]) < threshold
+                and oa[r] >= min_open
+            ]
+            if rids:
+                out[t] = rids
+        return out
+
+    def low_confidence_frames(
+        self, threshold: float = 0.65, min_open_area: int | None = None
+    ) -> list[tuple[int, float, int]]:
+        """Return list of (frame_idx, min_conf, n_uncertain_regions) sorted worst-first."""
+        flagged = self.flagged_regions(threshold, min_open_area)
+        out = [
+            (t, min(float(self.region_conf[t][r]) for r in rids), len(rids))
+            for t, rids in flagged.items()
+        ]
+        out.sort(key=lambda x: (x[1], -x[2], x[0]))
+        return out
 
 
 def _compute_dominator_tree(n_regions: int, neighbors_list: list[list[int]]) -> tuple[list[int], list[int]]:
@@ -417,31 +496,106 @@ def compute_cel_shadow(
     return out
 
 
-def analyze_frame(
-    line_gray: np.ndarray,
+def extract_kage_sen(
+    rgba: np.ndarray,
     *,
-    max_gap_px: int = 8,
     ink_threshold: int = 96,
-    denoise_mode: int = 1,
-    sliver_max_area: int = 24,
-    barrier_mask: np.ndarray | None = None,
+    chroma_thresh: int = 42,
+    kage_mask_flags: int = 7,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Separate anime red(1)/blue(2)/green(3) kage-sen shadow/highlight trace lines from black main ink.
+    Returns (main_ink_alpha, wall_alpha, is_wall, kage_type), all (H, W) uint8.
+    """
+    lib = _load_accel()
+    arr = np.ascontiguousarray(rgba, dtype=np.uint8)
+    if arr.ndim != 3 or arr.shape[2] != 4 or arr.shape[0] <= 0 or arr.shape[1] <= 0:
+        raise ValueError(f"extract_kage_sen expects non-empty (H, W, 4) RGBA array, got shape {arr.shape}")
+    H, W = arr.shape[:2]
+    main_ink = np.empty((H, W), dtype=np.uint8)
+    wall_alpha = np.empty((H, W), dtype=np.uint8)
+    is_wall = np.empty((H, W), dtype=np.uint8)
+    kage_type = np.empty((H, W), dtype=np.uint8)
+    lib.cf_extract_kage_sen(
+        arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+        main_ink.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+        wall_alpha.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+        is_wall.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+        kage_type.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+        W, H, int(ink_threshold), int(chroma_thresh), int(kage_mask_flags),
+    )
+    return main_ink, wall_alpha, is_wall, kage_type
+
+
+def _compute_kage_border_channels(region_map: np.ndarray, kage_type: np.ndarray) -> dict[tuple[int, int], int]:
+    """Identify the dominant kage-sen channel (1=RED, 2=BLUE, 3=GREEN) along each adjacent region pair (r, s)."""
+    total_counts: dict[tuple[int, int], int] = {}
+    kage_votes: dict[tuple[int, int], list[int]] = {}
+
+    for r_left, r_right, k_left, k_right in (
+        (region_map[:, :-1], region_map[:, 1:], kage_type[:, :-1], kage_type[:, 1:]),
+        (region_map[:-1, :], region_map[1:, :], kage_type[:-1, :], kage_type[1:, :]),
+    ):
+        m = (r_left != r_right) & (r_left > 0) & (r_right > 0)
+        if not np.any(m):
+            continue
+        a = np.minimum(r_left[m], r_right[m]).astype(np.int64)
+        b = np.maximum(r_left[m], r_right[m]).astype(np.int64)
+        packed = (a << 20) | b
+        uniq, cnts = np.unique(packed, return_counts=True)
+        for pval, cnt in zip(uniq.tolist(), cnts.tolist()):
+            key = (pval >> 20, pval & 0xFFFFF)
+            total_counts[key] = total_counts.get(key, 0) + cnt
+
+        k0 = k_left[m]
+        k1 = k_right[m]
+        km = (k0 > 0) | (k1 > 0)
+        if not np.any(km):
+            continue
+        for pa, pb, c0, c1 in zip(a[km].tolist(), b[km].tolist(), k0[km].tolist(), k1[km].tolist()):
+            key = (pa, pb)
+            v = kage_votes.get(key)
+            if v is None:
+                v = [0, 0, 0, 0, 0]
+                kage_votes[key] = v
+            v[4] += 1
+            if c0 > 0:
+                v[c0] += 1
+            if c1 > 0 and c1 != c0:
+                v[c1] += 1
+
+    out: dict[tuple[int, int], int] = {}
+    for key, v in kage_votes.items():
+        kc = v[4]
+        tot = total_counts.get(key, kc)
+        if kc < 2 or (kc * 4 < tot and kc < 16):
+            continue
+        best_ch = 1
+        best_v = v[1]
+        for ch in (2, 3):
+            if v[ch] > best_v:
+                best_v = v[ch]
+                best_ch = ch
+        if best_v > 0:
+            out[key] = best_ch
+            out[(key[1], key[0])] = best_ch
+    return out
+
+
+def _finish_frame_analysis(
+    is_ink: np.ndarray,
+    seg_alpha: np.ndarray,
+    display_ink_alpha: np.ndarray,
+    *,
+    max_gap_px: int,
+    sliver_max_area: int,
+    barrier_mask: np.ndarray | None,
+    kage_map: np.ndarray | None = None,
+    ink_threshold: int = 96,
 ) -> FrameAnalysis:
     lib = _load_accel()
-    gray = np.ascontiguousarray(line_gray, dtype=np.uint8)
-    if gray.ndim != 2 or gray.shape[0] <= 0 or gray.shape[1] <= 0:
-        raise ValueError(f"analyze_frame expects non-empty 2D (H, W) array, got shape {gray.shape}")
-    H, W = gray.shape
-    ink_alpha = np.empty((H, W), dtype=np.uint8)
-    is_ink = np.empty((H, W), dtype=np.uint8)
+    H, W = is_ink.shape
     region_map = np.empty((H, W), dtype=np.int32)
     edt_sq = np.empty((H, W), dtype=np.int32)
-
-    lib.cf_extract_ink(
-        gray.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
-        ink_alpha.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
-        is_ink.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
-        W, H, int(ink_threshold), int(denoise_mode),
-    )
     if barrier_mask is not None:
         bar_arr = np.ascontiguousarray(barrier_mask, dtype=np.uint8)
         if bar_arr.shape != (H, W):
@@ -453,7 +607,7 @@ def analyze_frame(
     n_regions = int(
         lib.cf_segment_frame_barrier(
             is_ink.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
-            ink_alpha.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            seg_alpha.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
             bar_ptr,
             region_map.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
             edt_sq.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
@@ -571,10 +725,82 @@ def analyze_frame(
             )
         )
 
+    kage_borders = _compute_kage_border_channels(region_map, kage_map) if kage_map is not None else {}
+    open_mask = display_ink_alpha < int(ink_threshold)
+    open_areas = np.bincount(region_map[open_mask], minlength=n_regions).astype(np.int32).tolist()
     return FrameAnalysis(
         width=W, height=H, n_regions=n_regions, region_map=region_map,
-        ink_alpha=ink_alpha, edt_sq=edt_sq, fg_bbox=(fg_x0, fg_y0, fg_x1, fg_y1),
+        ink_alpha=display_ink_alpha, edt_sq=edt_sq, fg_bbox=(fg_x0, fg_y0, fg_x1, fg_y1),
         fg_area=fg_area, n_fg_objects=max(1, major_objs), objects=objects, regions=regions,
+        kage_map=kage_map, kage_border_channels=kage_borders, open_areas=open_areas,
+    )
+
+
+def analyze_frame(
+    line_gray: np.ndarray,
+    *,
+    max_gap_px: int = 8,
+    ink_threshold: int = 96,
+    denoise_mode: int = 1,
+    sliver_max_area: int = 24,
+    barrier_mask: np.ndarray | None = None,
+) -> FrameAnalysis:
+    lib = _load_accel()
+    gray = np.ascontiguousarray(line_gray, dtype=np.uint8)
+    if gray.ndim != 2 or gray.shape[0] <= 0 or gray.shape[1] <= 0:
+        raise ValueError(f"analyze_frame expects non-empty 2D (H, W) array, got shape {gray.shape}")
+    H, W = gray.shape
+    ink_alpha = np.empty((H, W), dtype=np.uint8)
+    is_ink = np.empty((H, W), dtype=np.uint8)
+
+    lib.cf_extract_ink(
+        gray.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+        ink_alpha.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+        is_ink.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+        W, H, int(ink_threshold), int(denoise_mode),
+    )
+    return _finish_frame_analysis(
+        is_ink, ink_alpha, ink_alpha,
+        max_gap_px=max_gap_px, sliver_max_area=sliver_max_area,
+        barrier_mask=barrier_mask, kage_map=None, ink_threshold=ink_threshold,
+    )
+
+
+def analyze_frame_rgba(
+    line_rgba: np.ndarray,
+    *,
+    max_gap_px: int = 8,
+    ink_threshold: int = 96,
+    chroma_thresh: int = 42,
+    kage_mask_flags: int = 7,
+    absorb_kage_sen: bool = True,
+    denoise_mode: int = 1,
+    sliver_max_area: int = 24,
+    barrier_mask: np.ndarray | None = None,
+) -> FrameAnalysis:
+    """Analyze an RGBA line-art frame with optional anime red/blue/green kage-sen detection & absorption."""
+    arr = np.ascontiguousarray(line_rgba, dtype=np.uint8)
+    if arr.ndim != 3 or arr.shape[2] != 4 or arr.shape[0] <= 0 or arr.shape[1] <= 0:
+        raise ValueError(f"analyze_frame_rgba expects (H, W, 4) RGBA array, got {arr.shape}")
+    if not absorb_kage_sen:
+        a = arr[:, :, 3].astype(np.int32)
+        inv = 255 - a
+        r = (arr[:, :, 0].astype(np.int32) * a + 255 * inv + 127) // 255
+        g = (arr[:, :, 1].astype(np.int32) * a + 255 * inv + 127) // 255
+        b = (arr[:, :, 2].astype(np.int32) * a + 255 * inv + 127) // 255
+        gray = ((77 * r + 150 * g + 29 * b + 128) >> 8).astype(np.uint8)
+        return analyze_frame(
+            gray, max_gap_px=max_gap_px, ink_threshold=ink_threshold,
+            denoise_mode=denoise_mode, sliver_max_area=sliver_max_area,
+            barrier_mask=barrier_mask,
+        )
+    main_ink, wall_alpha, is_wall, kage_type = extract_kage_sen(
+        arr, ink_threshold=ink_threshold, chroma_thresh=chroma_thresh, kage_mask_flags=kage_mask_flags,
+    )
+    return _finish_frame_analysis(
+        is_wall, wall_alpha, main_ink,
+        max_gap_px=max_gap_px, sliver_max_area=sliver_max_area,
+        barrier_mask=barrier_mask, kage_map=kage_type, ink_threshold=ink_threshold,
     )
 
 
@@ -620,6 +846,26 @@ def _build_pair_transitions(
     diag = math.hypot(fa.width, fa.height)
     edges_out: list[list[TransitionEdge]] = [[] for _ in range(na)]
 
+    bg_edges: list[TransitionEdge] = []
+    kbc_b = fb.kage_border_channels
+    for s in range(1, nb):
+        bg_ov = float(overlap[0, s])
+        if bg_ov < 8.0:
+            continue
+        if kbc_b and any((s, nb_r) in kbc_b for nb_r in fb.regions[s].neighbors):
+            continue
+        fg_ov = float(col_sums[s] - overlap[0, s]) if int(col_sums[s]) > int(overlap[0, s]) else 0.0
+        rb_s = max(1.0, float(fb.regions[s].area) * 0.25)
+        denom = max(rb_s, bg_ov + fg_ov)
+        bg_frac = bg_ov / denom
+        fg_frac = fg_ov / denom
+        if bg_frac >= 0.52 and fg_frac < 0.28:
+            sc = min(0.92, 0.75 * bg_frac + 0.17)
+            bg_edges.append(TransitionEdge(src=0, dst=s, score=sc, iou=bg_frac, recall_dst=bg_frac, is_disocclusion=False, recall_src=bg_frac))
+    bg_edges.sort(key=lambda e: e.score, reverse=True)
+    edges_out[0] = bg_edges
+
+    kbc_a = fa.kage_border_channels
     for r in range(1, na):
         ra = fa.regions[r]
         ra_s = max(1.0, float(ra.area) * 0.25)
@@ -651,6 +897,10 @@ def _build_pair_transitions(
             depth_sim = 1.0 if ra.depth == rb.depth else (0.70 if abs(ra.depth - rb.depth) == 1 else 0.35)
 
             is_disocc = (r_main > 0 and s != r_main)
+            if is_disocc:
+                shrink = float(ra.area - fb.regions[r_main].area)
+                if shrink >= 0.45 * float(rb.area) and recall_dst >= 0.80 and (ov / rb_s) >= 0.78 and ov >= 16.0:
+                    is_disocc = False
 
             split_bonus = 0.0
             if not is_disocc:
@@ -673,7 +923,17 @@ def _build_pair_transitions(
                     score *= 0.08
 
             if score >= 0.05:
-                cand.append(TransitionEdge(src=r, dst=s, score=score, iou=iou, recall_dst=recall_dst, is_disocclusion=is_disocc))
+                cand.append(TransitionEdge(src=r, dst=s, score=score, iou=iou, recall_dst=recall_dst, is_disocclusion=is_disocc, recall_src=recall_src))
+
+        bg_ov_r = float(overlap[r, 0])
+        if bg_ov_r >= 8.0 and not (kbc_a and any((r, nb_r) in kbc_a for nb_r in ra.neighbors)):
+            fg_ov_r = float(row_sums[r] - overlap[r, 0]) if int(row_sums[r]) > int(overlap[r, 0]) else 0.0
+            denom_r = max(ra_s, bg_ov_r + fg_ov_r)
+            bg_frac_r = bg_ov_r / denom_r
+            fg_frac_r = fg_ov_r / denom_r
+            if bg_frac_r >= 0.52 and fg_frac_r < 0.28:
+                sc_r = min(0.92, 0.75 * bg_frac_r + 0.17)
+                cand.append(TransitionEdge(src=r, dst=0, score=sc_r, iou=bg_frac_r, recall_dst=bg_frac_r, is_disocclusion=False, recall_src=bg_frac_r))
 
         cand.sort(key=lambda e: e.score, reverse=True)
         edges_out[r] = cand[:6]
@@ -866,23 +1126,27 @@ def _compute_pair_graph(
     bwd_w: dict[tuple[int, int], float] = {}
     fwd_iou: dict[tuple[int, int], float] = {}
     bwd_iou: dict[tuple[int, int], float] = {}
+    fe_disocc = {(r, e.dst) for r, elist in enumerate(fe) for e in elist if e.is_disocclusion}
+    be_disocc = {(e.dst, s) for s, elist in enumerate(be) for e in elist if e.is_disocclusion}
     for r, elist in enumerate(fe):
         for e in elist:
             k = (r, e.dst)
             cov_s = min(1.0, max(e.iou, e.recall_dst) / 0.15)
+            b_damp = 0.08 if k in be_disocc else 1.0
             fwd_w[k] = fwd_w.get(k, 0.0) + 0.55 * e.score * cov_s
-            bwd_w[k] = bwd_w.get(k, 0.0) + 0.55 * e.score
+            bwd_w[k] = bwd_w.get(k, 0.0) + 0.55 * e.score * b_damp
             cur_iou = max(e.iou, 0.0 if e.is_disocclusion else 0.65 * e.recall_dst)
             fwd_iou[k] = max(fwd_iou.get(k, 0.0), cur_iou * cov_s)
-            bwd_iou[k] = max(bwd_iou.get(k, 0.0), cur_iou)
+            bwd_iou[k] = max(bwd_iou.get(k, 0.0), cur_iou * b_damp)
     for s, elist in enumerate(be):
         for e in elist:
             k = (e.dst, s)
             cov_r = min(1.0, max(e.iou, e.recall_dst) / 0.15)
-            fwd_w[k] = fwd_w.get(k, 0.0) + 0.55 * e.score
+            f_damp = 0.08 if k in fe_disocc else 1.0
+            fwd_w[k] = fwd_w.get(k, 0.0) + 0.55 * e.score * f_damp
             bwd_w[k] = bwd_w.get(k, 0.0) + 0.55 * e.score * cov_r
             cur_iou = max(e.iou, 0.0 if e.is_disocclusion else 0.65 * e.recall_dst)
-            fwd_iou[k] = max(fwd_iou.get(k, 0.0), cur_iou)
+            fwd_iou[k] = max(fwd_iou.get(k, 0.0), cur_iou * f_damp)
             bwd_iou[k] = max(bwd_iou.get(k, 0.0), cur_iou * cov_r)
     for (r, s), w in fwd_w.items():
         if w >= 0.02:
@@ -920,6 +1184,9 @@ def analyze_shot(
         )
     T = len(frames)
     W, H = frames[0].width, frames[0].height
+    for idx, fr in enumerate(frames[1:], start=1):
+        if fr.width != W or fr.height != H:
+            raise ValueError(f"Frame {idx} size {(fr.width, fr.height)} does not match Frame 0 size {(W, H)}")
     fwd_edges: list[list[list[TransitionEdge]]] = [[] for _ in range(T)]
     bwd_edges: list[list[list[TransitionEdge]]] = [[] for _ in range(T)]
     fwd_in: list[list[list[tuple[int, float, float]]]] = [[[] for _ in range(f.n_regions)] for f in frames]
@@ -946,16 +1213,199 @@ def analyze_shot(
     )
 
 
+def analyze_shot_rgba(
+    line_rgbas: list[np.ndarray],
+    *,
+    max_gap_px: int = 8,
+    ink_threshold: int = 96,
+    chroma_thresh: int = 42,
+    kage_mask_flags: int = 7,
+    absorb_kage_sen: bool = True,
+    denoise_mode: int = 1,
+    sliver_max_area: int = 24,
+    barrier_masks: dict[int, np.ndarray] | list[np.ndarray | None] | None = None,
+) -> ShotGraphCache:
+    """Analyze a sequence of RGBA frames with anime kage-sen (red/blue/green) shadow-line detection & absorption."""
+    if not line_rgbas:
+        raise ValueError("analyze_shot_rgba requires at least one frame")
+    frames: list[FrameAnalysis] = []
+    for idx, rgba in enumerate(line_rgbas):
+        bm: np.ndarray | None = None
+        if isinstance(barrier_masks, dict):
+            bm = barrier_masks.get(idx)
+        elif isinstance(barrier_masks, list) and idx < len(barrier_masks):
+            bm = barrier_masks[idx]
+        frames.append(
+            analyze_frame_rgba(
+                rgba,
+                max_gap_px=max_gap_px,
+                ink_threshold=ink_threshold,
+                chroma_thresh=chroma_thresh,
+                kage_mask_flags=kage_mask_flags,
+                absorb_kage_sen=absorb_kage_sen,
+                denoise_mode=denoise_mode,
+                sliver_max_area=sliver_max_area,
+                barrier_mask=bm,
+            )
+        )
+    T = len(frames)
+    W, H = frames[0].width, frames[0].height
+    for idx, fr in enumerate(frames[1:], start=1):
+        if fr.width != W or fr.height != H:
+            raise ValueError(f"Frame {idx} size {(fr.width, fr.height)} does not match Frame 0 size {(W, H)}")
+    fwd_edges: list[list[list[TransitionEdge]]] = [[] for _ in range(T)]
+    bwd_edges: list[list[list[TransitionEdge]]] = [[] for _ in range(T)]
+    fwd_in: list[list[list[tuple[int, float, float]]]] = [[[] for _ in range(f.n_regions)] for f in frames]
+    bwd_in: list[list[list[tuple[int, float, float]]]] = [[[] for _ in range(f.n_regions)] for f in frames]
+
+    for t in range(T - 1):
+        fe, be, fi_b, bi_a = _compute_pair_graph(frames[t], frames[t + 1], W, H)
+        fwd_edges[t] = fe
+        bwd_edges[t + 1] = be
+        fwd_in[t + 1] = fi_b
+        bwd_in[t] = bi_a
+
+    obj_relock_geom = _precompute_object_relock_geom(frames, W, H)
+    return ShotGraphCache(
+        width=W, height=H, frames=frames,
+        fwd_edges=fwd_edges, bwd_edges=bwd_edges,
+        fwd_in=fwd_in, bwd_in=bwd_in,
+        obj_relock_geom=obj_relock_geom,
+        max_gap_px=max_gap_px,
+        ink_threshold=ink_threshold,
+        denoise_mode=denoise_mode,
+        sliver_max_area=sliver_max_area,
+        absorb_kage_sen=absorb_kage_sen,
+        chroma_thresh=chroma_thresh,
+        kage_mask_flags=kage_mask_flags,
+    )
+
+
+def _derive_anime_shade_hex(base_hex: str, role: str) -> str:
+    """Derive a clean hue-shifted anime cel shadow/highlight hex from a base flat color."""
+    s = base_hex.strip().lstrip("#")
+    if _HEX_RE.match(s):
+        if len(s) == 3:
+            r, g, b = int(s[0] * 2, 16), int(s[1] * 2, 16), int(s[2] * 2, 16)
+        else:
+            r, g, b = int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16)
+    else:
+        r, g, b = 180, 180, 180
+    if role == "highlight":
+        nr = min(255, int(math.floor(r + (255 - r) * 0.36 + 0.5)))
+        ng = min(255, int(math.floor(g + (252 - g) * 0.34 + 0.5)))
+        nb = min(255, int(math.floor(b + (240 - b) * 0.24 + 0.5)))
+    elif role == "deep_shadow":
+        nr = max(0, int(math.floor(r * 0.56 + 0.5)))
+        ng = max(0, int(math.floor(g * 0.52 + 0.5)))
+        nb = max(0, int(math.floor(b * 0.64 + 0.5)))
+    else:
+        nr = max(0, int(math.floor(r * 0.74 + 0.5)))
+        ng = max(0, int(math.floor(g * 0.70 + 0.5)))
+        nb = max(0, int(math.floor(b * 0.80 + 0.5)))
+    return f"#{nr:02x}{ng:02x}{nb:02x}"
+
+
+def auto_seed_kage_regions(
+    frame: FrameAnalysis,
+    seed_edits: dict[int, int],
+    swatches: list,
+    *,
+    channel_roles: dict[int, str] | None = None,
+) -> tuple[dict[int, int], list]:
+    """Auto-seed unpainted regions separated by red(1)/blue(2)/green(3) kage-sen boundaries from painted regions.
+    Returns (updated_edits, updated_swatches). Existing manually painted regions are NEVER overwritten.
+    Pass 1 matches directly against artist-painted base regions; Pass 2 chains nested secondary pockets
+    (e.g. a green deep-shadow pocket inside a blue shadow zone) back to the underlying base swatch.
+    Default Japanese anime convention: 1 (Red) = highlight, 2 (Blue) = shadow, 3 (Green) = deep_shadow.
+    """
+    roles = channel_roles or {1: "highlight", 2: "shadow", 3: "deep_shadow"}
+    role_suffix = {"highlight": "Highlight", "shadow": "Shadow", "deep_shadow": "Deep Shadow"}
+    base_edits = dict(seed_edits)
+    edits = dict(seed_edits)
+    out_swatches = list(swatches)
+    if not frame.kage_border_channels or not base_edits:
+        return edits, out_swatches
+
+    swatch_by_id = {sw.id: sw for sw in out_swatches}
+    region_root_base: dict[int, int] = dict(base_edits)
+    derived_cache: dict[tuple[int, str], int] = {}
+    swatch_cls = type(out_swatches[0]) if out_swatches else None
+    next_id = max((sw.id for sw in out_swatches), default=0) + 1
+
+    def _get_or_create_derived(base_lbl: int, role: str) -> int:
+        nonlocal next_id
+        cache_key = (base_lbl, role)
+        if cache_key not in derived_cache:
+            base_sw = swatch_by_id[base_lbl]
+            new_hex = _derive_anime_shade_hex(base_sw.hex, role)
+            new_name = f"{base_sw.name} {role_suffix.get(role, 'Shadow')}"
+            if swatch_cls is not None:
+                try:
+                    new_sw = swatch_cls(id=next_id, name=new_name, hex=new_hex)
+                except TypeError:
+                    from .exporters import Swatch as _DefaultSwatch
+                    new_sw = _DefaultSwatch(id=next_id, name=new_name, hex=new_hex)
+            else:
+                new_sw = {"id": next_id, "name": new_name, "hex": new_hex}
+            out_swatches.append(new_sw)
+            swatch_by_id[next_id] = new_sw
+            derived_cache[cache_key] = next_id
+            next_id += 1
+        return derived_cache[cache_key]
+
+    for pass_idx in range(2):
+        source_map = base_edits if pass_idx == 0 else dict(edits)
+        new_assigns: list[tuple[int, int, int]] = []
+        for r in range(1, frame.n_regions):
+            if r in edits:
+                continue
+            ri = frame.regions[r]
+            best_root = 0
+            best_ch = 0
+            best_frac = 0.0
+            for nb_r, frac in ri.neighbors.items():
+                if nb_r <= 0 or nb_r not in source_map:
+                    continue
+                ch = frame.kage_border_channels.get((r, nb_r), 0)
+                if ch > 0 and frac > best_frac:
+                    root_lbl = region_root_base.get(nb_r, source_map[nb_r])
+                    if root_lbl in swatch_by_id:
+                        best_frac = frac
+                        best_root = root_lbl
+                        best_ch = ch
+            if pass_idx == 0 and best_root > 0:
+                # Defer secondary pocket if a LARGER unpainted kage-sen neighbor shares a stronger border
+                defer = False
+                for nb_r, frac in ri.neighbors.items():
+                    if nb_r > 0 and nb_r not in source_map and frame.kage_border_channels.get((r, nb_r), 0) > 0:
+                        if frame.regions[nb_r].area > ri.area and frac > best_frac:
+                            defer = True
+                            break
+                if defer:
+                    continue
+            if best_root > 0 and best_ch > 0:
+                new_assigns.append((r, best_root, best_ch))
+        for r, root_lbl, ch in new_assigns:
+            role = roles.get(ch, "shadow")
+            edits[r] = _get_or_create_derived(root_lbl, role)
+            region_root_base[r] = root_lbl
+    return edits, out_swatches
+
+
 def update_frame_in_shot(
     cache: ShotGraphCache,
     frame_idx: int,
-    line_gray: np.ndarray,
+    line_frame: np.ndarray,
     *,
     barrier_mask: np.ndarray | None = None,
     max_gap_px: int | None = None,
     ink_threshold: int | None = None,
     denoise_mode: int | None = None,
     sliver_max_area: int | None = None,
+    absorb_kage_sen: bool | None = None,
+    chroma_thresh: int | None = None,
+    kage_mask_flags: int | None = None,
 ) -> ShotGraphCache:
     """Fast single-frame re-segmentation + local 2-neighbor edge update for Barrier Pen edits."""
     T = len(cache.frames)
@@ -966,14 +1416,27 @@ def update_frame_in_shot(
     den = cache.denoise_mode if denoise_mode is None else denoise_mode
     slv = cache.sliver_max_area if sliver_max_area is None else sliver_max_area
 
-    new_f = analyze_frame(
-        line_gray,
-        max_gap_px=gap,
-        ink_threshold=thr,
-        denoise_mode=den,
-        sliver_max_area=slv,
-        barrier_mask=barrier_mask,
-    )
+    if line_frame.ndim == 3 and line_frame.shape[2] == 4:
+        new_f = analyze_frame_rgba(
+            line_frame,
+            max_gap_px=gap,
+            ink_threshold=thr,
+            chroma_thresh=cache.chroma_thresh if chroma_thresh is None else chroma_thresh,
+            kage_mask_flags=cache.kage_mask_flags if kage_mask_flags is None else kage_mask_flags,
+            absorb_kage_sen=cache.absorb_kage_sen if absorb_kage_sen is None else absorb_kage_sen,
+            denoise_mode=den,
+            sliver_max_area=slv,
+            barrier_mask=barrier_mask,
+        )
+    else:
+        new_f = analyze_frame(
+            line_frame,
+            max_gap_px=gap,
+            ink_threshold=thr,
+            denoise_mode=den,
+            sliver_max_area=slv,
+            barrier_mask=barrier_mask,
+        )
     W, H = cache.width, cache.height
     if new_f.width != W or new_f.height != H:
         raise ValueError(f"Frame size {(new_f.width, new_f.height)} does not match shot {(W, H)}")
@@ -1010,6 +1473,9 @@ def update_frame_in_shot(
         ink_threshold=thr if T == 1 else cache.ink_threshold,
         denoise_mode=den if T == 1 else cache.denoise_mode,
         sliver_max_area=slv if T == 1 else cache.sliver_max_area,
+        absorb_kage_sen=cache.absorb_kage_sen,
+        chroma_thresh=cache.chroma_thresh,
+        kage_mask_flags=cache.kage_mask_flags,
     )
 
 
@@ -1101,20 +1567,61 @@ def propagate_labels(
                 if sc <= 0.05:
                     continue
                 acc[:] += np.float32((w * w) * sc) * src_p[r]
-            acc[bg_idx] *= bg_decay
+            raw_tot = float(acc.sum(dtype=np.float64))
+            if raw_tot <= 1e-6:
+                continue
+            if float(acc[bg_idx]) < 0.55 * raw_tot:
+                acc[bg_idx] *= bg_decay
             tot = float(acc.sum(dtype=np.float64))
             if tot <= 1e-6:
                 continue
             dst_p[s] = (acc.astype(np.float64) / tot).astype(np.float32)
             dst_c[s] = new_c
 
-    # PHASE 1: Unbroken-lineage forward tracking
-    for t in range(1, T):
-        _sweep_step(t, t - 1, fwd_in[t], min_edge=0.28)
-
-    # PHASE 2: O(N) lookup of cached Whole-Object Keyframe-0 Hungarian Re-Lock (<1ms!)
+    # PHASE 1: Unbroken-lineage forward tracking (+ empty-merge return to original Key-0 empty shape)
     fr0 = cache.frames[0]
     lbl0 = np.argmax(probs[0], axis=1)
+    relocked_bg: list[set[int]] = [set() for _ in range(T)]
+    for t in range(1, T):
+        _sweep_step(t, t - 1, fwd_in[t], min_edge=0.26)
+        ft_p1 = cache.frames[t]
+        for (ot_idx, _o0_idx, rmap, qual, _ocost) in cache.obj_relock_geom[t]:
+            if qual < 0.70:
+                continue
+            ot_p1 = ft_p1.objects[ot_idx]
+            for r in ot_p1.region_ids:
+                if locked[t][r] or r not in rmap:
+                    continue
+                r0 = rmap[r]
+                if int(lbl0[r0]) != bg_idx:
+                    continue
+                rt_info = ft_p1.regions[r]
+                r0_info = fr0.regions[r0]
+                if rt_info.depth != r0_info.depth:
+                    continue
+                if abs(math.log(max(1.0, float(rt_info.area)) / max(1.0, float(r0_info.area)))) > 0.35:
+                    continue
+                if math.hypot(rt_info.rel_x - r0_info.rel_x, rt_info.rel_y - r0_info.rel_y) > 0.08:
+                    continue
+                has_bg_pred = False
+                has_large_fg_pred = False
+                for pr, pw, pmi in fwd_in[t][r]:
+                    if pw < 0.20 and pmi < 0.25:
+                        continue
+                    pl = int(np.argmax(probs[t - 1][pr]))
+                    if pl == bg_idx:
+                        if pr == 0 or float(conf[t - 1][pr]) >= 0.50:
+                            has_bg_pred = True
+                    elif cache.frames[t - 1].regions[pr].area >= 0.60 * rt_info.area:
+                        has_large_fg_pred = True
+                if has_bg_pred and not has_large_fg_pred:
+                    if int(np.argmax(probs[t][r])) != bg_idx:
+                        probs[t][r, :] = 0.0
+                        probs[t][r, bg_idx] = 1.0
+                        conf[t][r] = 0.98
+                    relocked_bg[t].add(r)
+
+    # PHASE 2: O(N) lookup of cached Whole-Object Keyframe-0 Hungarian Re-Lock (<1ms!)
     kf0_adj_pairs: set[tuple[int, int]] = set()
     for r in range(1, fr0.n_regions):
         la = int(lbl0[r])
@@ -1136,29 +1643,38 @@ def propagate_labels(
                 if conf[t][r] < 0.50:
                     continue
                 lr = int(cur_l[r])
+                if lr == bg_idx:
+                    continue
                 for nb, frac in ft.regions[r].neighbors.items():
                     if nb > 0 and frac >= 0.12 and conf[t][nb] >= 0.50:
                         ln = int(cur_l[nb])
-                        if lr != ln and (lr, ln) not in kf0_adj_pairs:
+                        if ln != bg_idx and lr != ln and (lr, ln) not in kf0_adj_pairs:
                             has_illegal_adj = True
                             break
                 if has_illegal_adj:
                     break
             disagree_a = sum(
                 ft.regions[r].area for r in ot.region_ids
-                if r in rmap and (conf[t][r] < 0.50 or int(cur_l[r]) != int(lbl0[rmap[r]]))
+                if r in rmap and not (int(cur_l[r]) == bg_idx and float(conf[t][r]) >= 0.60)
+                and (conf[t][r] < 0.50 or int(cur_l[r]) != int(lbl0[rmap[r]]))
             )
             needs_obj_relock = (
                 (low_a > 0.10 * tot_a)
-                or (has_illegal_adj and qual >= 0.62)
+                or (has_illegal_adj and qual >= 0.62 and disagree_a > 0.08 * tot_a)
                 or (qual >= 0.70 and disagree_a > 0.14 * tot_a)
             )
             if not needs_obj_relock:
                 continue
-            relock_all = (low_a > 0.25 * tot_a) or has_illegal_adj or (qual >= 0.70 and disagree_a > 0.14 * tot_a)
+            relock_all = (
+                (low_a > 0.25 * tot_a)
+                or (has_illegal_adj and disagree_a > 0.08 * tot_a)
+                or (qual >= 0.70 and disagree_a > 0.14 * tot_a)
+            )
             relock_c = min(0.95, 0.78 + 0.20 * qual)
             for r in ot.region_ids:
                 if locked[t][r] or r not in rmap:
+                    continue
+                if int(cur_l[r]) == bg_idx and float(conf[t][r]) >= 0.60:
                     continue
                 if relock_all or conf[t][r] < 0.72:
                     li = int(lbl0[rmap[r]])
@@ -1170,9 +1686,9 @@ def propagate_labels(
     # PHASE 3: Bidirectional sandwich propagation from ALL anchors
     for _pass in range(2):
         for t in range(T - 2, 0, -1):
-            _sweep_step(t, t + 1, bwd_in[t], min_edge=0.28)
+            _sweep_step(t, t + 1, bwd_in[t], min_edge=0.26)
         for t in range(1, T):
-            _sweep_step(t, t - 1, fwd_in[t], min_edge=0.28)
+            _sweep_step(t, t - 1, fwd_in[t], min_edge=0.26)
 
     # PHASE 3B: Surgical 1-to-1 Track Ripple for Artist Correction Clicks on t > 0
     # Walks cleanly forward & backward ONLY along the clicked region's own 1-to-1 track (never bleeds sideways!)
@@ -1184,7 +1700,11 @@ def propagate_labels(
             if not elist:
                 break
             br, bw, bmi = max(elist, key=lambda x: x[1])
-            if (bw < 0.45 and bmi < 0.48) or locked[cur_t - 1][br]:
+            if (bw < 0.45 and bmi < 0.48) or locked[cur_t - 1][br] or br in relocked_bg[cur_t - 1]:
+                break
+            cur_a = max(1, cache.frames[cur_t].regions[cur_r].area)
+            br_a = max(1, cache.frames[cur_t - 1].regions[br].area)
+            if br_a > 2.2 * cur_a or cur_a > 2.2 * br_a:
                 break
             # Check mutual top-1 (cur_r is br's best successor too -> strict 1-to-1!)
             out_e = bwd_in[cur_t - 1][br]
@@ -1205,7 +1725,11 @@ def propagate_labels(
             if not elist:
                 break
             bs, bw, bmi = max(elist, key=lambda x: x[1])
-            if (bw < 0.45 and bmi < 0.48) or locked[cur_t + 1][bs]:
+            if (bw < 0.45 and bmi < 0.48) or locked[cur_t + 1][bs] or bs in relocked_bg[cur_t + 1]:
+                break
+            cur_a = max(1, cache.frames[cur_t].regions[cur_r].area)
+            bs_a = max(1, cache.frames[cur_t + 1].regions[bs].area)
+            if bs_a > 2.2 * cur_a or cur_a > 2.2 * bs_a:
                 break
             in_e = fwd_in[cur_t + 1][bs]
             if not in_e or max(in_e, key=lambda x: x[1])[0] != cur_r:
@@ -1273,6 +1797,15 @@ def propagate_labels(
                     if sv > best_per_lbl[li]:
                         best_per_lbl[li] = sv
 
+                for pr_r, pw, _pmi in fwd_in[t][r]:
+                    sc = float(conf[t - 1][pr_r])
+                    if pw >= 0.14 and sc >= 0.50:
+                        best_per_lbl += np.float32(0.45 * pw * sc) * probs[t - 1][pr_r]
+                if t + 1 < T:
+                    for nx_r, nw, _nmi in bwd_in[t][r]:
+                        sc = float(conf[t + 1][nx_r])
+                        if nw >= 0.14 and sc >= 0.50:
+                            best_per_lbl += np.float32(0.45 * nw * sc) * probs[t + 1][nx_r]
                 best_per_lbl[bg_idx] = 0.0
                 if best_per_lbl.max() > 0.05:
                     pp = best_per_lbl ** 3
@@ -1301,15 +1834,133 @@ def propagate_labels(
     out_labels: list[np.ndarray] = []
     out_conf: list[np.ndarray] = []
     idx_to_lbl = np.array(labels_sorted, dtype=np.int32)
+    min_open_u2 = max(16, int(math.floor(cache.width * cache.height * 0.00034 + 0.5)))
     for t in range(T):
+        fr = cache.frames[t]
+        nr = fr.n_regions
         out_labels.append(idx_to_lbl[hard_idx[t]])
         p = probs[t]
         if C >= 2:
             part = np.partition(p, C - 2, axis=1)
-            margin = ((part[:, C - 1] - part[:, C - 2]) * conf[t]).astype(np.float32)
+            margins = (part[:, C - 1] - part[:, C - 2]).astype(np.float64)
         else:
-            margin = conf[t].copy()
-        margin[locked[t]] = 1.0
-        out_conf.append(margin)
+            margins = np.ones(nr, dtype=np.float64)
+        rc = np.zeros(nr, dtype=np.float32)
+        u2_lost: set[int] = set()
+        if t > 0:
+            prev_fr = cache.frames[t - 1]
+            prev_oa = prev_fr.open_areas if prev_fr.open_areas else [ri.area for ri in prev_fr.regions]
+            prev_fe = cache.fwd_edges[t - 1]
+            for r_prev in range(1, prev_fr.n_regions):
+                if int(hard_idx[t - 1][r_prev]) == bg_idx or prev_oa[r_prev] < min_open_u2:
+                    continue
+                elist = prev_fe[r_prev]
+                if elist and elist[0].dst > 0 and elist[0].recall_src >= 0.55:
+                    u2_lost.add(elist[0].dst)
+        kbc = fr.kage_border_channels
+        for r in range(nr):
+            if locked[t][r]:
+                rc[r] = 1.0
+                continue
+            margin = float(margins[r])
+            base_c = margin * float(conf[t][r])
+            li = int(hard_idx[t][r])
+            if li == bg_idx:
+                has_kage = bool(kbc and any((r, nb) in kbc for nb in fr.regions[r].neighbors))
+                if has_kage:
+                    rc[r] = 0.15
+                elif t == 0:
+                    rc[r] = 0.20
+                elif r in u2_lost and r not in relocked_bg[t]:
+                    rc[r] = 0.25
+                else:
+                    has_interior_empty = False
+                    has_ext_air = False
+                    for pr, pw, pmi in fwd_in[t][r]:
+                        if int(hard_idx[t - 1][pr]) == bg_idx and (pw >= 0.35 or pmi >= 0.35):
+                            if pr == 0:
+                                has_ext_air = True
+                            elif float(out_conf[t - 1][pr]) >= 0.50 and (
+                                pmi >= 0.45 or fr.regions[r].area >= 0.55 * cache.frames[t - 1].regions[pr].area
+                            ):
+                                has_interior_empty = True
+                                break
+                    if has_interior_empty:
+                        rc[r] = max(0.75, base_c)
+                    elif has_ext_air:
+                        rc[r] = 0.55
+                    else:
+                        rc[r] = 0.20
+                continue
+            best_pr = -1
+            best_pw = -1.0
+            best_pmi = 0.0
+            best_ref_t = -1
+            merge_conflict = False
+            same_lbl_cnt = 0
+            same_lbl_area = 0
+            same_lbl_mi = 0.0
+            same_lbl_max_c = -1.0
+            if t > 0:
+                lbl_max_a: dict[int, int] = {}
+                for pr, pw, pmi in fwd_in[t][r]:
+                    if pr <= 0:
+                        continue
+                    pli = int(hard_idx[t - 1][pr])
+                    if pli == li:
+                        if pw > best_pw:
+                            best_pw, best_pr, best_pmi, best_ref_t = pw, pr, pmi, t - 1
+                        if pw >= 0.15:
+                            same_lbl_cnt += 1
+                            same_lbl_area += cache.frames[t - 1].regions[pr].area
+                            same_lbl_mi += pmi
+                            pc_val = float(out_conf[t - 1][pr])
+                            if pc_val > same_lbl_max_c:
+                                same_lbl_max_c = pc_val
+                    if pw >= 0.25 and pli != bg_idx:
+                        pa = cache.frames[t - 1].regions[pr].area
+                        if pa > lbl_max_a.get(pli, 0):
+                            lbl_max_a[pli] = pa
+                if len(lbl_max_a) >= 2:
+                    a_win = lbl_max_a.get(li, max(lbl_max_a.values()))
+                    a_other = max((a for k, a in lbl_max_a.items() if k != li), default=0)
+                    if a_other >= 0.30 * max(1, a_win):
+                        merge_conflict = True
+            if best_pr < 0 and t + 1 < T:
+                for nr_id, nw, nmi in bwd_in[t][r]:
+                    if nr_id > 0 and (t == 0 or bool(locked[t + 1][nr_id])) and int(hard_idx[t + 1][nr_id]) == li and nw > best_pw:
+                        best_pw, best_pr, best_pmi, best_ref_t = nw, nr_id, nmi, t + 1
+            if best_pr < 0:
+                rc[r] = min(base_c, 0.35)
+            elif merge_conflict:
+                rc[r] = min(base_c, 0.42)
+            else:
+                ra = cache.frames[best_ref_t].regions[best_pr]
+                rb = fr.regions[r]
+                if best_ref_t == t - 1 and same_lbl_cnt >= 2:
+                    geom_iou = min(1.0, same_lbl_mi)
+                    ref_area = float(same_lbl_area)
+                else:
+                    geom_iou = best_pmi
+                    ref_area = float(ra.area)
+                area_fit = math.exp(-abs(math.log(max(1.0, float(rb.area)) / max(1.0, ref_area))) / 0.65)
+                eff_area_fit = max(area_fit, min(1.0, geom_iou / 0.65)) if rb.area <= ref_area else area_fit
+                shift_fit = math.exp(-math.hypot(rb.rel_x - ra.rel_x, rb.rel_y - ra.rel_y) / 0.14)
+                geom_score = 0.45 * min(1.0, geom_iou) + 0.30 * eff_area_fit + 0.25 * shift_fit
+                prev_c = (
+                    same_lbl_max_c
+                    if (best_ref_t == t - 1 and same_lbl_cnt >= 2 and same_lbl_max_c >= 0.0)
+                    else (float(out_conf[best_ref_t][best_pr]) if best_ref_t == t - 1 else 1.0)
+                )
+                eff_base = max(base_c, margin * min(0.98, prev_c * 0.996)) if (best_ref_t == t - 1 and same_lbl_cnt >= 2) else base_c
+                if prev_c <= 0.361:
+                    rc[r] = min(eff_base, 0.36)
+                elif geom_iou >= 0.72 and eff_area_fit >= 0.75 and shift_fit >= 0.75 and margin >= 0.85:
+                    rc[r] = max(eff_base, min(0.95, 0.75 + 0.20 * geom_score))
+                elif geom_score < 0.55:
+                    rc[r] = min(eff_base, 0.15 + 0.75 * geom_score)
+                else:
+                    rc[r] = min(eff_base, 0.30 + 0.70 * geom_score)
+        out_conf.append(rc)
 
-    return PropagationResult(region_labels=out_labels, region_conf=out_conf, frames=cache.frames)
+    return PropagationResult(region_labels=out_labels, region_conf=out_conf, frames=cache.frames, locked=locked)

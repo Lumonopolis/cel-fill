@@ -1,14 +1,16 @@
-# Krita Plugin: `cel-fill`
+# Krita 5.2+ / 5.3+ Plugin: `cel-fill` (Zero-Pip 1-Click ZIP)
 
-Deterministic cross-frame cel flat-color propagator for Krita 5.x (zero ML, CPU-only).
+Self-contained deterministic cross-frame cel flat-color & anime `kage-sen` shadow-line propagator for Krita 5.2+ and 5.3+ (zero `pip`, zero NumPy, zero Pillow, zero ML).
 
-## Install
-1. Install the `cel-fill` Python package into Krita's Python environment (or add `python/` from this repository to `PYTHONPATH`).
-2. Copy `krita_cel_fill.desktop` and `krita_cel_fill/` into Krita's `pykrita` resource directory (`Settings -> Manage Resources -> Open Resource Folder -> pykrita/`).
-3. Restart Krita and enable **Cel Fill Propagator** in `Settings -> Configure Krita -> Python Plugin Manager`.
+## 1-Click Install
+1. Download `krita-cel-fill-v0.4.0.zip` (or build locally via `python3 scripts/build_plugins.py`).
+2. In Krita, open **`Tools → Scripts → Import Python Plugin from File...`** and select `krita-cel-fill-v0.4.0.zip`.
+3. Restart Krita and enable **Cel Fill Studio** in **`Settings → Configure Krita → Python Plugin Manager`**.
+4. Open the dockable panel via **`Settings → Dockers → Cel Fill`**.
 
-## Usage
-1. Paint flat colors on Frame 0 (and any optional correction keyframes) on a layer named **`Cel Fill Seeds`** (or the layer directly below your line art).
-2. Select your animated line-art Paint Layer.
-3. Run **`Tools -> Scripts -> Cel Fill: Propagate Flat Colors`**.
-4. Crisp transparent flat-color frames are written to **`Cel Fill Flats`** underneath your line art.
+## Workflow
+1. Select your animated line-art Paint Layer (supports black ink plus red/blue/green anime `kage-sen` shadow/highlight trace lines).
+2. Click **`+ Seeds`** and drop flat colour fills on Frame 0 (and optional correction keyframes).
+3. *(Optional)* Click **`+ Barriers`** to draw invisible gap seals across wide open regions (`>16 px`).
+4. Click **`Fill shot`** — crisp animated flats appear on **`Cel Fill Flats`** (plus optional **`Cel Fill Shadows`** multiply layer and **`Cel Fill Clean Line Art`** with colour lines cleanly absorbed).
+5. Use **`Check N`** when uncertain frames appear, or click any colour chip in **`Palette`** to recolour that region class across every frame instantaneously.
