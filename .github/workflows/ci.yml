@@ -41,6 +41,7 @@ jobs:
           python -m pip install -e ".[dev]"
       - name: Run 5-way parity, exporter, CLI, kage-sen, Krita and Blender plugin tests
         run: |
+          (cd packages/cel-fill-core && npm ci && npm run build)
           python3 scripts/build_plugins.py
           pytest -s tests/test_cel_fill.py tests/test_exporters_and_krita.py tests/test_v04_plugins_and_kage_sen.py
       - name: Build sdist + wheel and smoke-test isolated wheel install
