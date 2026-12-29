@@ -88,11 +88,36 @@ def build_krita_zip(dist_dir: Path) -> Path:
     return out_zip
 
 
-def build_blender_zip(dist_dir: Path) -> Path:
+def build_blender_zip(dist_dir: Path, blender_bin: str | None = None) -> Path:
+    import subprocess
+    import tempfile
+
     plugin_root = ROOT / "plugins" / "blender-cel-fill"
     _sync_engine(plugin_root / "_engine")
 
     out_zip = dist_dir / f"blender-cel-fill-v{VERSION}.zip"
+    blender = blender_bin or shutil.which("blender")
+    if not blender and Path("/Applications/Blender.app/Contents/MacOS/Blender").exists():
+        blender = "/Applications/Blender.app/Contents/MacOS/Blender"
+
+    if blender and Path(blender).exists():
+        if out_zip.exists():
+            out_zip.unlink()
+        subprocess.run(
+            [
+                blender,
+                "--command",
+                "extension",
+                "build",
+                "--source-dir",
+                str(plugin_root),
+                "--output-filepath",
+                str(out_zip),
+            ],
+            check=True,
+        )
+        return out_zip
+
     with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         _add_dir_entry(zf, "_engine/")
         for p in sorted(plugin_root.rglob("*")):
