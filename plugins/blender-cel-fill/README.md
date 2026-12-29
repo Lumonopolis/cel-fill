@@ -1,14 +1,18 @@
-# Blender 4.3+ / 5.x Extension: `cel-fill` (Grease Pencil v3, Zero-Pip 1-Click ZIP)
+# Cel Fill for Blender (4.3–5.2+)
 
-Self-contained deterministic cross-frame gap-closing flatting and anime `kage-sen` (red/blue/green shadow-line) propagator for **Blender 4.3+, 4.4, 4.5, and 5.x Grease Pencil v3** (`GREASEPENCIL`). Zero `pip`, zero external downloads, zero ML.
+Deterministic cross-frame gap-closing flatting and anime `kage-sen` (red, blue, and green shadow-line) propagation for Blender 4.3–5.2+ Grease Pencil v3 (`GREASEPENCIL`). Everything runs locally with no `pip`, no external downloads, and no ML models.
 
-## 1-Click Install
-1. Download `blender-cel-fill-v0.4.0.zip` (or build locally via `python3 scripts/build_plugins.py`).
-2. In Blender 4.3+ / 5.x, open **`Edit → Preferences → Get Extensions → ▾ (top-right) → Install from Disk...`** (or drag-and-drop the `.zip` into Blender).
-3. Select any **Grease Pencil** object and open the **`3D Viewport → Sidebar (N) → Cel Fill`** tab.
+## Install
 
-## Workflow
-1. Keep animated line art on your Grease Pencil layer (supports black ink plus red/blue/green anime `kage-sen` shadow/highlight strokes).
-2. Click **`+ Seeds`** to create **`Cel Fill Seeds`** and paint filled shapes or color dabs on Frame 0 (plus optional correction keyframes).
-3. *(Optional)* Click **`+ Barriers`** to draw invisible seals across very wide gaps.
-4. Click **`Fill shot`** — clean, depth-ordered vector fill polygons (with exact transparent hole cutouts) are written onto **`Cel Fill Flats`** below your lines, using linked `CelFill_*` materials so editing any material's fill colour updates the entire animation instantaneously.
+1. Download `blender-cel-fill-v0.4.0.zip` from [GitHub Releases](https://github.com/Lumonopolis/cel-fill/releases) (or build it locally with `python3 scripts/build_plugins.py`).
+2. In Blender, open **Edit → Preferences → Get Extensions → ▾ → Install from Disk...** and select the ZIP, or drag and drop the ZIP straight into Blender.
+3. Select any Grease Pencil object and open **3D Viewport → Sidebar (N) → Cel Fill**.
+
+## Use
+
+1. Keep your animated cleanup lines on your Grease Pencil layer (black ink plus optional red, blue, or green anime `kage-sen` shadow and highlight strokes).
+2. Click **+ Seeds** to create a **`Cel Fill Seeds`** layer and drop color dabs or filled shapes on Frame 0, plus optional correction keys on later frames.
+3. If a drawing has a very wide gap, click **+ Barriers** to draw an invisible seal across the opening.
+4. Click **Fill shot**. Clean, depth-ordered vector fill polygons (with transparent hole cutouts) land on **`Cel Fill Flats`** below your lines, using linked `CelFill_*` materials so editing any material color updates the whole shot right away.
+
+Licensed under GPL-3.0-or-later ([LICENSE](LICENSE)).

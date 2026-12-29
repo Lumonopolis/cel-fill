@@ -43,7 +43,7 @@ Every export runs 100% locally in both the Browser Studio and Python CLI:
 - **Layered OpenRaster (`.ora`)** — line art + optional `svg:multiply` `Cel Shadows` + color-separated flat layers.
 - **Animated Spritesheet + JSON Manifest (`.zip`)** — frame/palette metadata for Godot, Unity, or Aseprite.
 - **Krita 5.3 Animation DockWidget (`dist/krita-cel-fill-v0.4.0.zip`, `57.9 KB`)** — zero-pip, zero-NumPy, zero-Pillow 1-click `.zip` plugin with live Linked Palette recoloring, `Cel Fill Barriers`, `kage-sen` absorption/auto-shading, hold-preserving line-keyframe mode, one-region-at-a-time `Check` stepping, and animated `Cel Fill Shadows`.
-- **Blender 5.2 Grease Pencil v3 Extension (`dist/blender-cel-fill-v0.4.0.zip`, `66.8 KB`)** — zero-pip 1-click extension (`blender_manifest.toml`) generating Chaikin-smoothed, depth-ordered vector fill polygons (with visibility-safe Eberly transparent hole cutouts), single-region `Check` contour stepping, and per-object linked `CelFill_*` materials on `Cel Fill Flats`.
+- **Blender 5.2 Grease Pencil v3 Extension (`dist/blender-cel-fill-v0.4.0.zip`, `78.6 KB`)** — zero-pip 1-click extension (`blender_manifest.toml`, GPL-3.0-or-later) generating Chaikin-smoothed, depth-ordered vector fill polygons (with visibility-safe Eberly transparent hole cutouts), single-region `Check` contour stepping, and per-object linked `CelFill_*` materials on `Cel Fill Flats`.
 
 ## Quickstart
 
@@ -141,6 +141,6 @@ python scripts/render_showcase_video.py --review-dir bench/results/film
 Full single-frame (`1920×1080`), 13-shot articulated multi-frame, 283.2M-pixel 3-way parity, PSD/Cel-Shadow/Barrier verification, and real-art production benchmark tables live in [`BENCHMARKS.md`](BENCHMARKS.md).
 
 ## Demo Art Attribution & License
-- **Code:** All `cel-fill` source code (`python/`, `packages/`, `web/*.{html,css,js}`, `plugins/`, `bench/`, `tests/`) is licensed under the **MIT License** ([`LICENSE`](LICENSE)).
+- **Code:** Core `cel-fill` source code (`python/`, `packages/`, `web/*.{html,css,js}`, `plugins/krita-cel-fill/`, `bench/`, `tests/`) is licensed under the **MIT License** ([`LICENSE`](LICENSE)). The Blender Extension (`plugins/blender-cel-fill/`) is licensed under **GPL-3.0-or-later** ([`plugins/blender-cel-fill/LICENSE`](plugins/blender-cel-fill/LICENSE)) for Blender Extensions compatibility.
 - **Sample Line Art:** Built-in Studio demos (`web/demos/*_sheet.png`) and showcase images and video (`docs/assets/`) feature hand-drawn animation frames from **Ochy-Bala — Episode 1** by **Anastasia Maizhegisheva / Morevna Project**, licensed under [CC-BY 4.0](https://creativecommons.org/licenses/by/4.0/) (`https://gitlab.com/OpenSourceAnimation/ochy-bala-ep01`). See [`web/demos/ATTRIBUTION.md`](web/demos/ATTRIBUTION.md) for exact scene paths and modifications.
 - **Studio fonts** [Jost](web/fonts/jost-OFL.txt) under the SIL Open Font License and [Permanent Marker](web/fonts/permanent-marker-Apache-2.0.txt) under Apache 2.0.

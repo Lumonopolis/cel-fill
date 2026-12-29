@@ -103,6 +103,18 @@ def _cache_dir() -> Path:
     env_dir = os.environ.get("CEL_FILL_CACHE_DIR", "").strip()
     if env_dir:
         candidates.append(Path(env_dir))
+    # Inside Blender 4.2+ Extensions, keep compiled cache inside the extension's user data directory.
+    try:
+        import bpy  # type: ignore[import-not-found]
+
+        if hasattr(bpy.utils, "extension_path_user") and __package__:
+            pkg_parts = __package__.split(".")
+            ext_pkg = ".".join(pkg_parts[:3]) if len(pkg_parts) >= 3 else __package__
+            ext_dir = bpy.utils.extension_path_user(ext_pkg, path="cache", create=True)
+            if ext_dir:
+                candidates.append(Path(ext_dir))
+    except Exception:
+        pass
     xdg = os.environ.get("XDG_CACHE_HOME", "").strip()
     if xdg:
         candidates.append(Path(xdg) / "cel-fill")
