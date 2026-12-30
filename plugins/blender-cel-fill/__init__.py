@@ -65,23 +65,32 @@ def _draw_check_overlay() -> None:
                 segs.append(world_pts[(i + 1) % n])
         if not segs:
             return
-        gpu.state.blend_set("ALPHA")
-        gpu.state.depth_test_set("NONE")
+        prev_blend = gpu.state.blend_get()
+        prev_depth = gpu.state.depth_test_get()
+        prev_lw = gpu.state.line_width_get() if hasattr(gpu.state, "line_width_get") else None
         try:
-            shader = gpu.shader.from_builtin("POLYLINE_UNIFORM_COLOR")
-            shader.bind()
-            region = getattr(bpy.context, "region", None)
-            if region is not None:
-                shader.uniform_float("viewportSize", (float(region.width), float(region.height)))
-            shader.uniform_float("lineWidth", 3.0)
-        except Exception:
-            shader = gpu.shader.from_builtin("UNIFORM_COLOR")
-            shader.bind()
-        shader.uniform_float("color", (1.0, 0.08, 0.62, 0.95))
-        batch = batch_for_shader(shader, "LINES", {"pos": segs})
-        batch.draw(shader)
-        gpu.state.depth_test_set("LESS_EQUAL")
-        gpu.state.blend_set("NONE")
+            gpu.state.blend_set("ALPHA")
+            gpu.state.depth_test_set("NONE")
+            try:
+                shader = gpu.shader.from_builtin("POLYLINE_UNIFORM_COLOR")
+                shader.bind()
+                region = getattr(bpy.context, "region", None)
+                if region is not None:
+                    shader.uniform_float("viewportSize", (float(region.width), float(region.height)))
+                shader.uniform_float("lineWidth", 3.0)
+            except Exception:
+                shader = gpu.shader.from_builtin("UNIFORM_COLOR")
+                shader.bind()
+            shader.uniform_float("color", (1.0, 0.08, 0.62, 0.95))
+            batch = batch_for_shader(shader, "LINES", {"pos": segs})
+            batch.draw(shader)
+            if hasattr(gpu.shader, "unbind"):
+                gpu.shader.unbind()
+        finally:
+            gpu.state.depth_test_set(prev_depth)
+            gpu.state.blend_set(prev_blend)
+            if prev_lw is not None and hasattr(gpu.state, "line_width_set"):
+                gpu.state.line_width_set(prev_lw)
     except Exception:
         pass
 
@@ -352,6 +361,14 @@ class CELFILL_PT_panel(Panel):
         box.prop(props, "output_layer")
         box.prop_search(props, "barrier_layer", gp, "layers")
 
+        key = _obj_key(context)
+        n_unc = len(_UNCERTAIN_BY_OBJ[key][0]) if (key is not None and key in _UNCERTAIN_BY_OBJ) else 0
+        act = layout.row(align=True)
+        act.scale_y = 1.3
+        act.operator("cel_fill.propagate", text="Fill shot")
+        if n_unc > 0:
+            act.operator("cel_fill.jump_uncertain", text=f"Check {n_unc}")
+
         box2 = layout.box()
         box2.label(text="Lines")
         box2.prop(props, "max_gap_px")
@@ -371,14 +388,6 @@ class CELFILL_PT_panel(Panel):
             box3.prop(props, "light_angle_deg")
             box3.prop(props, "shadow_width_px")
             box3.prop(props, "shadow_opacity")
-
-        key = _obj_key(context)
-        n_unc = len(_UNCERTAIN_BY_OBJ[key][0]) if (key is not None and key in _UNCERTAIN_BY_OBJ) else 0
-        act = layout.row(align=True)
-        act.scale_y = 1.3
-        act.operator("cel_fill.propagate", text="Fill shot")
-        if n_unc > 0:
-            act.operator("cel_fill.jump_uncertain", text=f"Check {n_unc}")
 
 
 _CLASSES = (

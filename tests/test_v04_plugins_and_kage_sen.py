@@ -548,6 +548,11 @@ def test_krita_fresh_wrapper_identity_regression_and_approved_panel_copy():
         "Check {",
     ):
         assert required_bl in blender_src, f"Missing approved copy {required_bl!r} in Blender __init__.py"
+    assert blender_src.index('"Fill shot"') < blender_src.index('box2.label(text="Lines")')
+    draw_overlay_src = blender_src.split("def _draw_check_overlay")[1].split("\ndef ")[0]
+    assert "gpu.state.blend_get()" in draw_overlay_src
+    assert "gpu.state.depth_test_get()" in draw_overlay_src
+    assert "finally:" in draw_overlay_src and "gpu.state.blend_set(prev_blend)" in draw_overlay_src
 
     # 2. Verify palette grouping + singular/plural status formatters
     from krita_cel_fill.extension import (
