@@ -65,17 +65,18 @@ def _draw_check_overlay() -> None:
                 segs.append(world_pts[(i + 1) % n])
         if not segs:
             return
+        gpu.state.blend_set("ALPHA")
+        gpu.state.depth_test_set("NONE")
         try:
             shader = gpu.shader.from_builtin("POLYLINE_UNIFORM_COLOR")
+            shader.bind()
             region = getattr(bpy.context, "region", None)
             if region is not None:
                 shader.uniform_float("viewportSize", (float(region.width), float(region.height)))
             shader.uniform_float("lineWidth", 3.0)
         except Exception:
             shader = gpu.shader.from_builtin("UNIFORM_COLOR")
-        gpu.state.blend_set("ALPHA")
-        gpu.state.depth_test_set("NONE")
-        shader.bind()
+            shader.bind()
         shader.uniform_float("color", (1.0, 0.08, 0.62, 0.95))
         batch = batch_for_shader(shader, "LINES", {"pos": segs})
         batch.draw(shader)

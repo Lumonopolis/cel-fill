@@ -118,7 +118,7 @@ Download ready-to-install `.zip` archives from [GitHub Releases (`v0.4.0`)](http
 - **Unprepared open ink (*Ochy-Bala* scene `007`):** On raw drawings with large open or missing boundaries and no barriers or mid-shot seeds, `cel-fill` fails safe by leaving open shapes unfilled (`20.5%` pixel-weighted base fill, `0.000058%` spill across six drawings) rather than bleeding paint across the canvas.
 - **`Check` review triage (no blanket precision claim):** `Check` steps through flagged regions one at a time. On *Ochy-Bala* `014` (`12` keys), recall is `100%` for solvable `>500 px` errors both before and after edits, while precision is `62.5%` (Krita 5.3) / `50.0%` (Blender 5.2) before edits and drops to `40%` / `20%` after fixing drawing 12 as real errors clear and 3–4 conservative flags remain.
 - **Mid-shot air openings:** Empty-region merge recovery restores regions that return to a Key-0 empty shape; empty air opening mid-shot with no Key-0 counterpart is not auto-restored.
-- **Tested host versions:** Native acceptance is verified on **Krita 5.3** (GUI, clean exit `0` via window close and `File > Quit`) and **Blender 5.2** (Grease Pencil v3; `SpaceView3D` `Check` contour overlay checked headless without a live GPU viewport).
+- **Tested host versions:** Native acceptance is verified on **Krita 5.3** (GUI, clean exit `0` via window close and `File > Quit`) and **Blender 5.2.1 LTS** (Grease Pencil v3; live Metal GPU `SpaceView3D` `Check` `POLYLINE_UNIFORM_COLOR` contour overlay verified in GUI with `--debug-gpu`, zero Python/GPU errors).
 
 ## Development & Verification
 ```bash
