@@ -102,19 +102,15 @@ export interface PropagationResult {
   lowConfidenceFrames(threshold?: number, minOpenArea?: number | null): Array<[number, number, number]>;
 }
 
-function hungarian(costIn: number[][]): number[] {
-  let n = costIn.length;
-  if (n === 0) return [];
-  let m = costIn[0]!.length;
-  let cost = costIn;
+function hungarianFlat(costIn: Float64Array, nIn: number, mIn: number): number[] {
+  if (nIn === 0) return [];
+  if (mIn === 0) return new Array<number>(nIn).fill(-1);
+  let n = nIn;
+  let m = mIn;
   let transposed = false;
   if (n > m) {
-    cost = Array.from({ length: m }, (_, j) =>
-      Array.from({ length: n }, (_, i) => costIn[i]![j]!)
-    );
-    const tmp = n;
-    n = m;
-    m = tmp;
+    n = mIn;
+    m = nIn;
     transposed = true;
   }
 
@@ -122,28 +118,46 @@ function hungarian(costIn: number[][]): number[] {
   const v = new Float64Array(m + 1);
   const p = new Int32Array(m + 1);
   const way = new Int32Array(m + 1);
+  const minv = new Float64Array(m + 1);
+  const used = new Uint8Array(m + 1);
 
   for (let i = 1; i <= n; i++) {
     p[0] = i;
     let j0 = 0;
-    const minv = new Float64Array(m + 1).fill(1e18);
-    const used = new Uint8Array(m + 1);
+    minv.fill(1e18);
+    used.fill(0);
     while (true) {
       used[j0] = 1;
       const i0 = p[j0]!;
       let delta = 1e18;
       let j1 = 0;
-      const rowI0 = cost[i0 - 1]!;
-      for (let j = 1; j <= m; j++) {
-        if (!used[j]) {
-          const cur = rowI0[j - 1]! - u[i0]! - v[j]!;
-          if (cur < minv[j]!) {
-            minv[j] = cur;
-            way[j] = j0;
+      if (!transposed) {
+        const off = (i0 - 1) * mIn;
+        for (let j = 1; j <= m; j++) {
+          if (!used[j]) {
+            const cur = costIn[off + j - 1]! - u[i0]! - v[j]!;
+            if (cur < minv[j]!) {
+              minv[j] = cur;
+              way[j] = j0;
+            }
+            if (minv[j]! < delta) {
+              delta = minv[j]!;
+              j1 = j;
+            }
           }
-          if (minv[j]! < delta) {
-            delta = minv[j]!;
-            j1 = j;
+        }
+      } else {
+        for (let j = 1; j <= m; j++) {
+          if (!used[j]) {
+            const cur = costIn[(j - 1) * mIn + (i0 - 1)]! - u[i0]! - v[j]!;
+            if (cur < minv[j]!) {
+              minv[j] = cur;
+              way[j] = j0;
+            }
+            if (minv[j]! < delta) {
+              delta = minv[j]!;
+              j1 = j;
+            }
           }
         }
       }
@@ -166,19 +180,29 @@ function hungarian(costIn: number[][]): number[] {
     }
   }
 
+  const ans = new Array<number>(nIn).fill(-1);
   if (!transposed) {
-    const ans = new Array<number>(n).fill(-1);
     for (let j = 1; j <= m; j++) {
       if (p[j]! > 0) ans[p[j]! - 1] = j - 1;
     }
-    return ans;
   } else {
-    const ans = new Array<number>(m).fill(-1);
     for (let j = 1; j <= m; j++) {
       if (p[j]! > 0) ans[j - 1] = p[j]! - 1;
     }
-    return ans;
   }
+  return ans;
+}
+
+function hungarian(costIn: number[][]): number[] {
+  const n = costIn.length;
+  if (n === 0) return [];
+  const m = costIn[0]!.length;
+  const flat = new Float64Array(n * m);
+  for (let i = 0; i < n; i++) {
+    const row = costIn[i]!;
+    for (let j = 0; j < m; j++) flat[i * m + j] = row[j]!;
+  }
+  return hungarianFlat(flat, n, m);
 }
 
 function computeDominatorTree(
@@ -405,33 +429,23 @@ function computeKageBorderChannels(
   return out;
 }
 
-function finishFrameAnalysis(
-  isInk: Uint8Array,
-  segAlpha: Uint8Array,
+function buildFrameAnalysisFromStats(
   displayInkAlpha: Uint8Array,
+  regionMap: Int32Array,
+  edtSqOut: Int32Array,
+  nRegions: number,
+  area: Int32Array,
+  sumX: Float64Array,
+  sumY: Float64Array,
+  bbox: Int32Array,
+  perim: Int32Array,
+  ragCounts: Int32Array,
   width: number,
   height: number,
-  opts: AnalyzeOptions,
-  backend: PixelBackend,
-  kageMap: Uint8Array | null = null
+  inkThr: number,
+  kageMap: Uint8Array | null = null,
+  precomputedOpenAreas: Int32Array | null = null
 ): FrameAnalysis {
-  const maxGapPx = opts.maxGapPx ?? 8;
-  const sliverMaxArea = opts.sliverMaxArea ?? 24;
-  const { regionMap, edtSqOut, nRegions } = backend.segmentFrame(
-    isInk,
-    segAlpha,
-    width,
-    height,
-    maxGapPx,
-    sliverMaxArea,
-    opts.barrierMask ?? null
-  );
-  const { area, sumX, sumY, bbox, perim, ragCounts } = backend.regionStatsAndRag(
-    regionMap,
-    width,
-    height,
-    nRegions
-  );
 
   const adjLists: number[][] = Array.from({ length: nRegions }, () => []);
   const nbMaps: Array<Map<number, number>> = Array.from({ length: nRegions }, () => new Map());
@@ -567,13 +581,17 @@ function finishFrameAnalysis(
     });
   }
 
-  const openAreas = new Int32Array(nRegions);
-  const inkThr = opts.inkThreshold ?? 96;
-  const totalPx = width * height;
-  for (let i = 0; i < totalPx; i++) {
-    if (displayInkAlpha[i]! < inkThr) {
-      const r = regionMap[i]!;
-      if (r >= 0 && r < nRegions) openAreas[r]!++;
+  let openAreas: Int32Array;
+  if (precomputedOpenAreas) {
+    openAreas = precomputedOpenAreas;
+  } else {
+    openAreas = new Int32Array(area);
+    const totalPx = width * height;
+    for (let i = 0; i < totalPx; i++) {
+      if (displayInkAlpha[i]! >= inkThr) {
+        const r = regionMap[i]!;
+        if (r >= 0 && r < nRegions) openAreas[r]!--;
+      }
     }
   }
 
@@ -593,6 +611,51 @@ function finishFrameAnalysis(
     kageBorderChannels: kageMap ? computeKageBorderChannels(regionMap, kageMap, width, height) : new Map(),
     openAreas,
   };
+}
+
+function finishFrameAnalysis(
+  isInk: Uint8Array,
+  segAlpha: Uint8Array,
+  displayInkAlpha: Uint8Array,
+  width: number,
+  height: number,
+  opts: AnalyzeOptions,
+  backend: PixelBackend,
+  kageMap: Uint8Array | null = null
+): FrameAnalysis {
+  const maxGapPx = opts.maxGapPx ?? 8;
+  const sliverMaxArea = opts.sliverMaxArea ?? 24;
+  const { regionMap, edtSqOut, nRegions } = backend.segmentFrame(
+    isInk,
+    segAlpha,
+    width,
+    height,
+    maxGapPx,
+    sliverMaxArea,
+    opts.barrierMask ?? null
+  );
+  const { area, sumX, sumY, bbox, perim, ragCounts } = backend.regionStatsAndRag(
+    regionMap,
+    width,
+    height,
+    nRegions
+  );
+  return buildFrameAnalysisFromStats(
+    displayInkAlpha,
+    regionMap,
+    edtSqOut,
+    nRegions,
+    area,
+    sumX,
+    sumY,
+    bbox,
+    perim,
+    ragCounts,
+    width,
+    height,
+    opts.inkThreshold ?? 96,
+    kageMap
+  );
 }
 
 export function analyzeFrame(
@@ -655,25 +718,13 @@ export function analyzeFrameRgba(
   return finishFrameAnalysis(isWall, wallAlpha, mainInkAlpha, width, height, opts, backend, kageType);
 }
 
-function buildPairTransitions(
+function buildPairTransitionsFromOverlap(
   fa: FrameAnalysis,
   fb: FrameAnalysis,
-  flowX: Float32Array,
-  flowY: Float32Array,
-  backend: PixelBackend
+  overlap: Int32Array
 ): TransitionEdge[][] {
   const na = fa.nRegions;
   const nb = fb.nRegions;
-  const overlap = backend.warpedOverlap(
-    fa.regionMap,
-    fb.regionMap,
-    flowX,
-    flowY,
-    fa.width,
-    fa.height,
-    na,
-    nb
-  );
 
   const intactMain = new Map<number, number>();
   for (let r = 1; r < na; r++) {
@@ -744,35 +795,46 @@ function buildPairTransitions(
   edgesOut[0] = bgEdges;
 
   const kbcA = fa.kageBorderChannels;
+  const nzList: number[] = [];
   for (let r = 1; r < na; r++) {
     const ra = fa.regions[r]!;
     const raS = Math.max(1.0, ra.area * 0.25);
-    const nz = new Set<number>();
+    nzList.length = 0;
     let maxOv = 0;
     const base = r * nb;
     for (let s = 1; s < nb; s++) {
       const ov = overlap[base + s]!;
       if (ov > 0) {
-        nz.add(s);
+        nzList.push(s);
         if (ov > maxOv) maxOv = ov;
       }
     }
     if (maxOv < 0.2 * raS) {
+      nzList.length = 0;
+      const raD = ra.depth, raRx = ra.relX, raRy = ra.relY;
       for (let s = 1; s < nb; s++) {
-        const rb = fb.regions[s]!;
-        if (
-          Math.abs(ra.depth - rb.depth) <= 1 &&
-          Math.hypot(ra.relX - rb.relX, ra.relY - rb.relY) < 0.18
-        ) {
-          nz.add(s);
+        if (overlap[base + s]! > 0) {
+          nzList.push(s);
+        } else {
+          const rb = fb.regions[s]!;
+          const dd = raD - rb.depth;
+          if (dd >= -1 && dd <= 1) {
+            const dx = raRx - rb.relX;
+            if (dx > -0.18 && dx < 0.18) {
+              const dy = raRy - rb.relY;
+              if (dy > -0.18 && dy < 0.18 && Math.hypot(dx, dy) < 0.18) {
+                nzList.push(s);
+              }
+            }
+          }
         }
       }
     }
 
     const rMain = intactMain.get(r) ?? -1;
     const cand: TransitionEdge[] = [];
-    const nzSorted = Array.from(nz).sort((a, b) => a - b);
-    for (const s of nzSorted) {
+    for (let ni = 0; ni < nzList.length; ni++) {
+      const s = nzList[ni]!;
       const rb = fb.regions[s]!;
       const ov = overlap[base + s]!;
       const rbS = Math.max(1.0, rb.area * 0.25);
@@ -916,6 +978,37 @@ function precomputeObjectRelockGeom(
     }
   }
 
+  const kf0Precomp = kf0Multi.map(([, o0]) => {
+    const r0s = o0.regionIds;
+    const nR0 = r0s.length;
+    const logRbArr = new Float64Array(nR0);
+    const rxB = new Float64Array(nR0);
+    const ryB = new Float64Array(nR0);
+    const cpB = new Float64Array(nR0);
+    const asB = new Float64Array(nR0);
+    const dpB = new Int32Array(nR0);
+    const p0Arr = new Int32Array(nR0);
+    const r0NbInv = new Map<number, Array<[number, number]>>();
+    for (let rjJ = 0; rjJ < nR0; rjJ++) {
+      const b = fr0.regions[r0s[rjJ]!]!;
+      logRbArr[rjJ] = Math.log(Math.max(1e-5, b.relArea));
+      rxB[rjJ] = b.relX;
+      ryB[rjJ] = b.relY;
+      cpB[rjJ] = b.compactness;
+      asB[rjJ] = b.aspect;
+      dpB[rjJ] = b.depth;
+      p0Arr[rjJ] = b.parentId <= 0 ? 0 : b.parentId;
+      for (const [knb, ev] of b.neighbors) {
+        if (ev > 0) {
+          let arr = r0NbInv.get(knb);
+          if (!arr) { arr = []; r0NbInv.set(knb, arr); }
+          arr.push([rjJ, ev]);
+        }
+      }
+    }
+    return { r0s, nR0, logRbArr, rxB, ryB, cpB, asB, dpB, p0Arr, r0NbInv };
+  });
+
   for (let t = 1; t < T; t++) {
     const ft = frames[t]!;
     const candObjs: Array<[number, ObjectInfo]> = [];
@@ -945,77 +1038,83 @@ function precomputeObjectRelockGeom(
         const predY = o0.cy + vy0 * t;
         const dBall = Math.hypot(ot.cx - predX, ot.cy - predY) / diag;
 
-        const r0s = o0.regionIds;
+        const { r0s, nR0, logRbArr, rxB, ryB, cpB, asB, dpB, p0Arr, r0NbInv } = kf0Precomp[j]!;
         const rts = ot.regionIds;
-        const cost: number[][] = Array.from({ length: rts.length }, () =>
-          new Array<number>(r0s.length).fill(0)
-        );
-        for (let riI = 0; riI < rts.length; riI++) {
+        const nRt = rts.length;
+        const cost = new Float64Array(nRt * nR0);
+        for (let riI = 0; riI < nRt; riI++) {
           const a = ft.regions[rts[riI]!]!;
           const logRa = Math.log(Math.max(1e-5, a.relArea));
-          for (let rjJ = 0; rjJ < r0s.length; rjJ++) {
-            const b = fr0.regions[r0s[rjJ]!]!;
-            const logRb = Math.log(Math.max(1e-5, b.relArea));
-            const dPos = Math.hypot(a.relX - b.relX, a.relY - b.relY);
-            const dArea = Math.abs(logRa - logRb);
-            const dComp = Math.abs(a.compactness - b.compactness);
-            const dAsp = Math.abs(a.aspect - b.aspect);
-            const dDep = a.depth === b.depth ? 0.0 : Math.abs(a.depth - b.depth) === 1 ? 0.55 : 1.6;
-            cost[riI]![rjJ] = 2.6 * dPos + 0.7 * dArea + 0.9 * dComp + 0.35 * dAsp + dDep;
+          const arx = a.relX, ary = a.relY, acp = a.compactness, aas = a.aspect, adp = a.depth;
+          const off = riI * nR0;
+          for (let rjJ = 0; rjJ < nR0; rjJ++) {
+            const dx = arx - rxB[rjJ]!;
+            const dy = ary - ryB[rjJ]!;
+            const dPos = Math.hypot(dx, dy);
+            const dArea = Math.abs(logRa - logRbArr[rjJ]!);
+            const dComp = Math.abs(acp - cpB[rjJ]!);
+            const dAsp = Math.abs(aas - asB[rjJ]!);
+            const dd = Math.abs(adp - dpB[rjJ]!);
+            const dDep = dd === 0 ? 0.0 : dd === 1 ? 0.55 : 1.6;
+            cost[off + rjJ] = 2.6 * dPos + 0.7 * dArea + 0.9 * dComp + 0.35 * dAsp + dDep;
           }
         }
 
-        const assign = hungarian(cost);
+        const assign = hungarianFlat(cost, nRt, nR0);
         const initR0 = new Map<number, number>();
-        for (let riI = 0; riI < assign.length; riI++) {
+        for (let riI = 0; riI < nRt; riI++) {
           const rjJ = assign[riI]!;
-          if (rjJ >= 0 && cost[riI]![rjJ]! < 1.35) initR0.set(rts[riI]!, r0s[rjJ]!);
+          if (rjJ >= 0 && cost[riI * nR0 + rjJ]! < 1.35) initR0.set(rts[riI]!, r0s[rjJ]!);
         }
 
-        const cost2: number[][] = Array.from({ length: rts.length }, () =>
-          new Array<number>(r0s.length).fill(0)
-        );
-        for (let riI = 0; riI < rts.length; riI++) {
+        const interM = new Float64Array(nRt * nR0);
+        const cost2 = new Float64Array(nRt * nR0);
+        for (let riI = 0; riI < nRt; riI++) {
           const a = ft.regions[rts[riI]!]!;
           const nbMapped = new Map<number, number>();
           for (const [nb, frac] of a.neighbors) {
             const m0 = nb === 0 ? 0 : (initR0.get(nb) ?? -1);
             if (m0 >= 0) nbMapped.set(m0, (nbMapped.get(m0) ?? 0) + frac);
           }
-          const pM0 = a.parentId <= 0 ? 0 : (initR0.get(a.parentId) ?? -1);
-          for (let rjJ = 0; rjJ < r0s.length; rjJ++) {
-            const b = fr0.regions[r0s[rjJ]!]!;
-            const p0 = b.parentId <= 0 ? 0 : b.parentId;
-            const parentPen = pM0 < 0 || pM0 === p0 ? 0.0 : 0.7;
-            let inter = 0.0;
-            for (const [kR0, fv] of nbMapped) {
-              const ev = b.neighbors.get(kR0) ?? 0.0;
-              if (ev > 0) inter += fv < ev ? fv : ev;
+          const off = riI * nR0;
+          for (const [kR0, fv] of nbMapped) {
+            const hits = r0NbInv.get(kR0);
+            if (hits) {
+              for (let h = 0; h < hits.length; h++) {
+                const pair = hits[h]!;
+                const ev = pair[1];
+                interM[off + pair[0]]! += fv < ev ? fv : ev;
+              }
             }
-            cost2[riI]![rjJ] = cost[riI]![rjJ]! + 0.85 * (1.0 - inter) + parentPen;
+          }
+          const pM0 = a.parentId <= 0 ? 0 : (initR0.get(a.parentId) ?? -1);
+          for (let rjJ = 0; rjJ < nR0; rjJ++) {
+            const parentPen = pM0 < 0 || pM0 === p0Arr[rjJ]! ? 0.0 : 0.7;
+            cost2[off + rjJ] = cost[off + rjJ]! + 0.85 * (1.0 - interM[off + rjJ]!) + parentPen;
           }
         }
 
-        const assign2 = hungarian(cost2);
+        const assign2 = hungarianFlat(cost2, nRt, nR0);
         const rmap = new Map<number, number>();
         let qualSum = 0.0;
-        for (let riI = 0; riI < assign2.length; riI++) {
+        for (let riI = 0; riI < nRt; riI++) {
           const rjJ = assign2[riI]!;
-          if (rjJ >= 0 && cost[riI]![rjJ]! < 1.55) {
+          const off = riI * nR0;
+          if (rjJ >= 0 && cost[off + rjJ]! < 1.55) {
             rmap.set(rts[riI]!, r0s[rjJ]!);
-            qualSum += Math.exp(-cost[riI]![rjJ]! * 0.75);
+            qualSum += Math.exp(-cost[off + rjJ]! * 0.75);
           } else {
             let bestJ = 0;
-            let bestV = cost2[riI]![0]!;
-            for (let jj = 1; jj < r0s.length; jj++) {
-              if (cost2[riI]![jj]! < bestV) {
-                bestV = cost2[riI]![jj]!;
+            let bestV = cost2[off]!;
+            for (let jj = 1; jj < nR0; jj++) {
+              if (cost2[off + jj]! < bestV) {
+                bestV = cost2[off + jj]!;
                 bestJ = jj;
               }
             }
-            if (cost[riI]![bestJ]! < 1.65) {
+            if (cost[off + bestJ]! < 1.65) {
               rmap.set(rts[riI]!, r0s[bestJ]!);
-              qualSum += Math.exp(-cost[riI]![bestJ]! * 0.75) * 0.8;
+              qualSum += Math.exp(-cost[off + bestJ]! * 0.75) * 0.8;
             }
           }
         }
@@ -1052,6 +1151,92 @@ function precomputeObjectRelockGeom(
   return out;
 }
 
+function computePairInitFlow(fa: FrameAnalysis, fb: FrameAnalysis): [number, number] {
+  if (fa.nFgObjects === 1 && fb.nFgObjects === 1) {
+    const cax = 0.5 * (fa.fgBbox[0] + fa.fgBbox[2]);
+    const cay = 0.5 * (fa.fgBbox[1] + fa.fgBbox[3]);
+    const cbx = 0.5 * (fb.fgBbox[0] + fb.fgBbox[2]);
+    const cby = 0.5 * (fb.fgBbox[1] + fb.fgBbox[3]);
+    return [Math.floor((cbx - cax) * 0.25 + 0.5), Math.floor((cby - cay) * 0.25 + 0.5)];
+  }
+  return [0, 0];
+}
+
+function assemblePairGraphFromOverlaps(
+  fa: FrameAnalysis,
+  fb: FrameAnalysis,
+  fwdOv: Int32Array,
+  bwdOv: Int32Array
+): {
+  fe: TransitionEdge[][];
+  be: TransitionEdge[][];
+  fwdInB: Array<Array<[number, number, number]>>;
+  bwdInA: Array<Array<[number, number, number]>>;
+} {
+  const fe = buildPairTransitionsFromOverlap(fa, fb, fwdOv);
+  const be = buildPairTransitionsFromOverlap(fb, fa, bwdOv);
+
+  const nA = fa.nRegions;
+  const nB = fb.nRegions;
+  const fwdInB: Array<Array<[number, number, number]>> = Array.from({ length: nB }, () => []);
+  const bwdInA: Array<Array<[number, number, number]>> = Array.from({ length: nA }, () => []);
+  const fwdW = new Map<number, number>();
+  const bwdW = new Map<number, number>();
+  const fwdIou = new Map<number, number>();
+  const bwdIou = new Map<number, number>();
+  const feDisocc = new Set<number>();
+  const beDisocc = new Set<number>();
+  for (let r = 0; r < fe.length; r++) {
+    for (const e of fe[r]!) {
+      if (e.isDisocclusion) feDisocc.add(r * nB + e.dst);
+    }
+  }
+  for (let s = 0; s < be.length; s++) {
+    for (const e of be[s]!) {
+      if (e.isDisocclusion) beDisocc.add(e.dst * nB + s);
+    }
+  }
+
+  for (let r = 0; r < fe.length; r++) {
+    const rBase = r * nB;
+    for (const e of fe[r]!) {
+      const k = rBase + e.dst;
+      const covS = Math.min(1.0, Math.max(e.iou, e.recallDst) / 0.15);
+      const bDamp = beDisocc.has(k) ? 0.08 : 1.0;
+      fwdW.set(k, (fwdW.get(k) ?? 0) + 0.55 * e.score * covS);
+      bwdW.set(k, (bwdW.get(k) ?? 0) + 0.55 * e.score * bDamp);
+      const curIou = Math.max(e.iou, e.isDisocclusion ? 0.0 : 0.65 * e.recallDst);
+      fwdIou.set(k, Math.max(fwdIou.get(k) ?? 0, curIou * covS));
+      bwdIou.set(k, Math.max(bwdIou.get(k) ?? 0, curIou * bDamp));
+    }
+  }
+  for (let s = 0; s < be.length; s++) {
+    for (const e of be[s]!) {
+      const k = e.dst * nB + s;
+      const covR = Math.min(1.0, Math.max(e.iou, e.recallDst) / 0.15);
+      const fDamp = feDisocc.has(k) ? 0.08 : 1.0;
+      fwdW.set(k, (fwdW.get(k) ?? 0) + 0.55 * e.score * fDamp);
+      bwdW.set(k, (bwdW.get(k) ?? 0) + 0.55 * e.score * covR);
+      const curIou = Math.max(e.iou, e.isDisocclusion ? 0.0 : 0.65 * e.recallDst);
+      fwdIou.set(k, Math.max(fwdIou.get(k) ?? 0, curIou * fDamp));
+      bwdIou.set(k, Math.max(bwdIou.get(k) ?? 0, curIou * covR));
+    }
+  }
+  for (const [k, w] of fwdW) {
+    if (w < 0.02) continue;
+    const s = k % nB;
+    const r = (k - s) / nB;
+    fwdInB[s]!.push([r, w, fwdIou.get(k)!]);
+  }
+  for (const [k, w] of bwdW) {
+    if (w < 0.02) continue;
+    const s = k % nB;
+    const r = (k - s) / nB;
+    bwdInA[r]!.push([s, w, bwdIou.get(k)!]);
+  }
+  return { fe, be, fwdInB, bwdInA };
+}
+
 function computePairGraph(
   fa: FrameAnalysis,
   fb: FrameAnalysis,
@@ -1064,81 +1249,12 @@ function computePairGraph(
   fwdInB: Array<Array<[number, number, number]>>;
   bwdInA: Array<Array<[number, number, number]>>;
 } {
-  let initDx4 = 0;
-  let initDy4 = 0;
-  if (fa.nFgObjects === 1 && fb.nFgObjects === 1) {
-    const cax = 0.5 * (fa.fgBbox[0] + fa.fgBbox[2]);
-    const cay = 0.5 * (fa.fgBbox[1] + fa.fgBbox[3]);
-    const cbx = 0.5 * (fb.fgBbox[0] + fb.fgBbox[2]);
-    const cby = 0.5 * (fb.fgBbox[1] + fb.fgBbox[3]);
-    initDx4 = Math.floor((cbx - cax) * 0.25 + 0.5);
-    initDy4 = Math.floor((cby - cay) * 0.25 + 0.5);
-  }
-
+  const [initDx4, initDy4] = computePairInitFlow(fa, fb);
   const fwdFlow = backend.computeCoarseFlow(fa.edtSq, fb.edtSq, width, height, initDx4, initDy4);
-  const fe = buildPairTransitions(fa, fb, fwdFlow.flowX, fwdFlow.flowY, backend);
-
+  const fwdOv = backend.warpedOverlap(fa.regionMap, fb.regionMap, fwdFlow.flowX, fwdFlow.flowY, width, height, fa.nRegions, fb.nRegions);
   const bwdFlow = backend.computeCoarseFlow(fb.edtSq, fa.edtSq, width, height, -initDx4, -initDy4);
-  const be = buildPairTransitions(fb, fa, bwdFlow.flowX, bwdFlow.flowY, backend);
-
-  const fwdInB: Array<Array<[number, number, number]>> = Array.from({ length: fb.nRegions }, () => []);
-  const bwdInA: Array<Array<[number, number, number]>> = Array.from({ length: fa.nRegions }, () => []);
-  const fwdW = new Map<string, number>();
-  const bwdW = new Map<string, number>();
-  const fwdIou = new Map<string, number>();
-  const bwdIou = new Map<string, number>();
-  const feDisocc = new Set<string>();
-  const beDisocc = new Set<string>();
-  for (let r = 0; r < fe.length; r++) {
-    for (const e of fe[r]!) {
-      if (e.isDisocclusion) feDisocc.add(`${r},${e.dst}`);
-    }
-  }
-  for (let s = 0; s < be.length; s++) {
-    for (const e of be[s]!) {
-      if (e.isDisocclusion) beDisocc.add(`${e.dst},${s}`);
-    }
-  }
-
-  for (let r = 0; r < fe.length; r++) {
-    for (const e of fe[r]!) {
-      const k = `${r},${e.dst}`;
-      const covS = Math.min(1.0, Math.max(e.iou, e.recallDst) / 0.15);
-      const bDamp = beDisocc.has(k) ? 0.08 : 1.0;
-      fwdW.set(k, (fwdW.get(k) ?? 0) + 0.55 * e.score * covS);
-      bwdW.set(k, (bwdW.get(k) ?? 0) + 0.55 * e.score * bDamp);
-      const curIou = Math.max(e.iou, e.isDisocclusion ? 0.0 : 0.65 * e.recallDst);
-      fwdIou.set(k, Math.max(fwdIou.get(k) ?? 0, curIou * covS));
-      bwdIou.set(k, Math.max(bwdIou.get(k) ?? 0, curIou * bDamp));
-    }
-  }
-  for (let s = 0; s < be.length; s++) {
-    for (const e of be[s]!) {
-      const k = `${e.dst},${s}`;
-      const covR = Math.min(1.0, Math.max(e.iou, e.recallDst) / 0.15);
-      const fDamp = feDisocc.has(k) ? 0.08 : 1.0;
-      fwdW.set(k, (fwdW.get(k) ?? 0) + 0.55 * e.score * fDamp);
-      bwdW.set(k, (bwdW.get(k) ?? 0) + 0.55 * e.score * covR);
-      const curIou = Math.max(e.iou, e.isDisocclusion ? 0.0 : 0.65 * e.recallDst);
-      fwdIou.set(k, Math.max(fwdIou.get(k) ?? 0, curIou * fDamp));
-      bwdIou.set(k, Math.max(bwdIou.get(k) ?? 0, curIou * covR));
-    }
-  }
-  for (const [k, w] of fwdW) {
-    if (w < 0.02) continue;
-    const sep = k.indexOf(",");
-    const r = parseInt(k.slice(0, sep), 10);
-    const s = parseInt(k.slice(sep + 1), 10);
-    fwdInB[s]!.push([r, w, fwdIou.get(k)!]);
-  }
-  for (const [k, w] of bwdW) {
-    if (w < 0.02) continue;
-    const sep = k.indexOf(",");
-    const r = parseInt(k.slice(0, sep), 10);
-    const s = parseInt(k.slice(sep + 1), 10);
-    bwdInA[r]!.push([s, w, bwdIou.get(k)!]);
-  }
-  return { fe, be, fwdInB, bwdInA };
+  const bwdOv = backend.warpedOverlap(fb.regionMap, fa.regionMap, bwdFlow.flowX, bwdFlow.flowY, width, height, fb.nRegions, fa.nRegions);
+  return assemblePairGraphFromOverlaps(fa, fb, fwdOv, bwdOv);
 }
 
 export function analyzeShot(
@@ -1155,38 +1271,77 @@ export function analyzeShot(
   const denoiseMode = opts.denoiseMode ?? 1;
   const sliverMaxArea = opts.sliverMaxArea ?? 24;
   const backend = getActiveBackend(opts.backend ?? "auto");
-  const bms = opts.barrierMasks;
-  const frames = lineGrays.map((g, idx) => {
-    let barrierMask: Uint8Array | null = null;
-    if (bms instanceof Map) {
-      barrierMask = bms.get(idx) ?? null;
-    } else if (Array.isArray(bms) && idx < bms.length) {
-      barrierMask = bms[idx] ?? null;
-    }
-    return analyzeFrame(g, width, height, { ...opts, barrierMask });
-  });
-  const T = frames.length;
+  const T = lineGrays.length;
   const fwdEdges: TransitionEdge[][][] = Array.from({ length: T }, () => []);
   const bwdEdges: TransitionEdge[][][] = Array.from({ length: T }, () => []);
-  const fwdIn: Array<Array<Array<[number, number, number]>>> = frames.map((f) =>
-    Array.from({ length: f.nRegions }, () => [])
-  );
-  const bwdIn: Array<Array<Array<[number, number, number]>>> = frames.map((f) =>
-    Array.from({ length: f.nRegions }, () => [])
-  );
+  let fwdIn: Array<Array<Array<[number, number, number]>>>;
+  let bwdIn: Array<Array<Array<[number, number, number]>>>;
+  let frames: FrameAnalysis[];
 
-  for (let t = 0; t < T - 1; t++) {
-    const { fe, be, fwdInB, bwdInA } = computePairGraph(
-      frames[t]!,
-      frames[t + 1]!,
-      width,
-      height,
-      backend
+  if (backend.analyzeShotResident) {
+    fwdIn = new Array(T);
+    bwdIn = new Array(T);
+    frames = new Array<FrameAnalysis>(T);
+    backend.analyzeShotResident<FrameAnalysis>(
+      lineGrays,
+      {
+        W: width,
+        H: height,
+        isRgba: false,
+        maxGapPx,
+        inkThreshold,
+        denoiseMode,
+        sliverMaxArea,
+        chromaThresh: 42,
+        kageMaskFlags: 7,
+        barrierMasks: opts.barrierMasks,
+      },
+      (t, d) => {
+        const f = buildFrameAnalysisFromStats(
+          d.inkAlpha, d.regionMap, d.edtSqOut, d.nRegions,
+          d.area, d.sumX, d.sumY, d.bbox, d.perim, d.ragCounts,
+          width, height, inkThreshold, null, d.openAreas
+        );
+        frames[t] = f;
+        fwdIn[t] = Array.from({ length: f.nRegions }, () => []);
+        bwdIn[t] = Array.from({ length: f.nRegions }, () => []);
+        return f;
+      },
+      (_t, prev, cur) => computePairInitFlow(prev, cur),
+      (t, fwdOv, bwdOv) => {
+        const { fe, be, fwdInB, bwdInA } = assemblePairGraphFromOverlaps(frames[t]!, frames[t + 1]!, fwdOv, bwdOv);
+        fwdEdges[t] = fe;
+        bwdEdges[t + 1] = be;
+        fwdIn[t + 1] = fwdInB;
+        bwdIn[t] = bwdInA;
+      }
     );
-    fwdEdges[t] = fe;
-    bwdEdges[t + 1] = be;
-    fwdIn[t + 1] = fwdInB;
-    bwdIn[t] = bwdInA;
+  } else {
+    const bms = opts.barrierMasks;
+    frames = lineGrays.map((g, idx) => {
+      let barrierMask: Uint8Array | null = null;
+      if (bms instanceof Map) {
+        barrierMask = bms.get(idx) ?? null;
+      } else if (Array.isArray(bms) && idx < bms.length) {
+        barrierMask = bms[idx] ?? null;
+      }
+      return analyzeFrame(g, width, height, { ...opts, barrierMask });
+    });
+    fwdIn = frames.map((f) => Array.from({ length: f.nRegions }, () => []));
+    bwdIn = frames.map((f) => Array.from({ length: f.nRegions }, () => []));
+    for (let t = 0; t < T - 1; t++) {
+      const { fe, be, fwdInB, bwdInA } = computePairGraph(
+        frames[t]!,
+        frames[t + 1]!,
+        width,
+        height,
+        backend
+      );
+      fwdEdges[t] = fe;
+      bwdEdges[t + 1] = be;
+      fwdIn[t + 1] = fwdInB;
+      bwdIn[t] = bwdInA;
+    }
   }
 
   const objRelockGeom = precomputeObjectRelockGeom(frames, width, height);
@@ -1219,39 +1374,81 @@ export function analyzeShotRgba(
   const inkThreshold = opts.inkThreshold ?? 96;
   const denoiseMode = opts.denoiseMode ?? 1;
   const sliverMaxArea = opts.sliverMaxArea ?? 24;
+  const absorb = opts.absorbKageSen !== false;
+  const chromaThresh = opts.chromaThresh ?? 42;
+  const kageMaskFlags = opts.kageMaskFlags ?? 7;
   const backend = getActiveBackend(opts.backend ?? "auto");
-  const bms = opts.barrierMasks;
-  const frames = lineRgbas.map((rgba, idx) => {
-    let barrierMask: Uint8Array | null = null;
-    if (bms instanceof Map) {
-      barrierMask = bms.get(idx) ?? null;
-    } else if (Array.isArray(bms) && idx < bms.length) {
-      barrierMask = bms[idx] ?? null;
-    }
-    return analyzeFrameRgba(rgba, width, height, { ...opts, barrierMask });
-  });
-  const T = frames.length;
+  const T = lineRgbas.length;
   const fwdEdges: TransitionEdge[][][] = Array.from({ length: T }, () => []);
   const bwdEdges: TransitionEdge[][][] = Array.from({ length: T }, () => []);
-  const fwdIn: Array<Array<Array<[number, number, number]>>> = frames.map((f) =>
-    Array.from({ length: f.nRegions }, () => [])
-  );
-  const bwdIn: Array<Array<Array<[number, number, number]>>> = frames.map((f) =>
-    Array.from({ length: f.nRegions }, () => [])
-  );
+  let fwdIn: Array<Array<Array<[number, number, number]>>>;
+  let bwdIn: Array<Array<Array<[number, number, number]>>>;
+  let frames: FrameAnalysis[];
 
-  for (let t = 0; t < T - 1; t++) {
-    const { fe, be, fwdInB, bwdInA } = computePairGraph(
-      frames[t]!,
-      frames[t + 1]!,
-      width,
-      height,
-      backend
+  if (absorb && backend.analyzeShotResident) {
+    fwdIn = new Array(T);
+    bwdIn = new Array(T);
+    frames = new Array<FrameAnalysis>(T);
+    backend.analyzeShotResident<FrameAnalysis>(
+      lineRgbas,
+      {
+        W: width,
+        H: height,
+        isRgba: true,
+        maxGapPx,
+        inkThreshold,
+        denoiseMode,
+        sliverMaxArea,
+        chromaThresh,
+        kageMaskFlags,
+        barrierMasks: opts.barrierMasks,
+      },
+      (t, d) => {
+        const f = buildFrameAnalysisFromStats(
+          d.inkAlpha, d.regionMap, d.edtSqOut, d.nRegions,
+          d.area, d.sumX, d.sumY, d.bbox, d.perim, d.ragCounts,
+          width, height, inkThreshold, d.kageType, d.openAreas
+        );
+        frames[t] = f;
+        fwdIn[t] = Array.from({ length: f.nRegions }, () => []);
+        bwdIn[t] = Array.from({ length: f.nRegions }, () => []);
+        return f;
+      },
+      (_t, prev, cur) => computePairInitFlow(prev, cur),
+      (t, fwdOv, bwdOv) => {
+        const { fe, be, fwdInB, bwdInA } = assemblePairGraphFromOverlaps(frames[t]!, frames[t + 1]!, fwdOv, bwdOv);
+        fwdEdges[t] = fe;
+        bwdEdges[t + 1] = be;
+        fwdIn[t + 1] = fwdInB;
+        bwdIn[t] = bwdInA;
+      }
     );
-    fwdEdges[t] = fe;
-    bwdEdges[t + 1] = be;
-    fwdIn[t + 1] = fwdInB;
-    bwdIn[t] = bwdInA;
+  } else {
+    const bms = opts.barrierMasks;
+    frames = lineRgbas.map((rgba, idx) => {
+      let barrierMask: Uint8Array | null = null;
+      if (bms instanceof Map) {
+        barrierMask = bms.get(idx) ?? null;
+      } else if (Array.isArray(bms) && idx < bms.length) {
+        barrierMask = bms[idx] ?? null;
+      }
+      return analyzeFrameRgba(rgba, width, height, { ...opts, barrierMask });
+    });
+    fwdIn = frames.map((f) => Array.from({ length: f.nRegions }, () => []));
+    bwdIn = frames.map((f) => Array.from({ length: f.nRegions }, () => []));
+    for (let t = 0; t < T - 1; t++) {
+      const { fe, be, fwdInB, bwdInA } = computePairGraph(
+        frames[t]!,
+        frames[t + 1]!,
+        width,
+        height,
+        backend
+      );
+      fwdEdges[t] = fe;
+      bwdEdges[t + 1] = be;
+      fwdIn[t + 1] = fwdInB;
+      bwdIn[t] = bwdInA;
+    }
   }
 
   const objRelockGeom = precomputeObjectRelockGeom(frames, width, height);
@@ -1268,9 +1465,9 @@ export function analyzeShotRgba(
     inkThreshold,
     denoiseMode,
     sliverMaxArea,
-    absorbKageSen: opts.absorbKageSen !== false,
-    chromaThresh: opts.chromaThresh ?? 42,
-    kageMaskFlags: opts.kageMaskFlags ?? 7,
+    absorbKageSen: absorb,
+    chromaThresh,
+    kageMaskFlags,
   };
 }
 

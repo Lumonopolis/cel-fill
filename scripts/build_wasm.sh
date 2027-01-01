@@ -16,7 +16,7 @@ OUT="$ROOT/packages/cel-fill-core/src/cel_fill_accel.wasm"
 OBJ="$(mktemp /tmp/cel_fill_accel.XXXXXX.o)"
 trap 'rm -f "$OBJ"' EXIT
 
-"$CLANG" --target=wasm32 -O3 -ffp-contract=off -std=c99 -mbulk-memory -fno-builtin -fno-exceptions -nostdlib -c "$SRC" -o "$OBJ"
+"$CLANG" --target=wasm32 -Os -msimd128 -mbulk-memory -ffp-contract=off -std=c99 -fno-builtin -fno-exceptions -nostdlib -Wall -Wextra -c "$SRC" -o "$OBJ"
 "$WASM_LD" \
   --no-entry \
   --strip-all \
@@ -31,7 +31,11 @@ trap 'rm -f "$OBJ"' EXIT
   --export=cf_segment_frame \
   --export=cf_segment_frame_barrier \
   --export=cf_compute_coarse_flow \
+  --export=cf_flow_pyr_bytes \
+  --export=cf_build_flow_pyr \
+  --export=cf_compute_coarse_flow_pyr \
   --export=cf_region_stats_and_rag \
+  --export=cf_open_areas \
   --export=cf_warped_overlap \
   --export=cf_compute_cel_shadow \
   "$OBJ" -o "$OUT"

@@ -29,7 +29,7 @@ Frame-by-frame flatting and shading burns hours per shot: paint-bucket tools lea
 - **In-Motion Animator Review & Live Linked Style Palette:** check flats in motion with drift-free `12 / 24 fps` playback (`Space`), dual onion skin (`O`: `t-1` blue / `t+1` green), uncertainty review (`C` / **To check**), `<5 ms` Live Linked Style Palette recoloring across all frames, and off-main-thread Web Worker WASM analysis so 1080p uploads stay responsive.
 - **Anime `kage-sen` (Red / Blue / Green) trace-line absorption & auto-shading:** subtractive black/chroma ink separation with 2-ring AA fringe removal and black T-junction protection seals red highlight, blue 1st-shadow, and green 2nd-shadow trace lines as fill barriers, strips every trace pixel cleanly from line art, and can auto-derive Highlight / Shadow / Deep Shadow swatches directly from your base flats (`--kage-sen`, `--auto-shade-kage`).
 - **Zero-Pip 1-Click Krita 5.3 & Blender 5.2 Extensions (tested):** work directly inside **Krita 5.3** (dockable `Cel Fill` panel with live Linked Palette, `Cel Fill Barriers`, `kage-sen` absorption, one-region-at-a-time `Check` selection stepping, hold-preserving keyframe mode, and animated `Cel Fill Shadows` — zero `pip`, zero NumPy, zero Pillow) or **Blender 5.2** (Grease Pencil v3 Chaikin-smoothed, depth-ordered vector fills with visibility-safe Eberly transparent hole cutouts, single-region `Check` contour stepping, and per-object linked `CelFill_*` materials).
-- **Zero-ML, zero-upload, bit-exact parity:** identical `0`-pixel-diff output across Python/C99, the freestanding `43 KB` WebAssembly core, Pure TypeScript, and the zero-dependency standalone plugin engine (C99 + float32-matched Pure Python stdlib) — plus byte-for-byte identical `.psd` output between Python and TypeScript.
+- **Zero-ML, zero-upload, bit-exact parity:** identical `0`-pixel-diff output across Python/C99, the freestanding `41.6 KiB` (`42,550 B`) WebAssembly SIMD128 core, Pure TypeScript, and the zero-dependency standalone plugin engine (C99 + float32-matched Pure Python stdlib) — plus byte-for-byte identical `.psd` output between Python and TypeScript.
 
 ![Ochy-Bala flats and shadows, a Steppe Bull detail, a sealed break and the exported PSD layers](docs/assets/cel-fill-v02-hero-showcase.png)
 
@@ -42,8 +42,8 @@ Every export runs 100% locally in both the Browser Studio and Python CLI:
 - **Per-Color Alpha Mattes (`.zip`)** — isolated per-swatch matte sequences for compositing.
 - **Layered OpenRaster (`.ora`)** — line art + optional `svg:multiply` `Cel Shadows` + color-separated flat layers.
 - **Animated Spritesheet + JSON Manifest (`.zip`)** — frame/palette metadata for Godot, Unity, or Aseprite.
-- **Krita 5.3 Animation DockWidget (`dist/krita-cel-fill-v0.4.0.zip`, `57.9 KB`)** — zero-pip, zero-NumPy, zero-Pillow 1-click `.zip` plugin with live Linked Palette recoloring, `Cel Fill Barriers`, `kage-sen` absorption/auto-shading, hold-preserving line-keyframe mode, one-region-at-a-time `Check` stepping, and animated `Cel Fill Shadows`.
-- **Blender 5.2 Grease Pencil v3 Extension (`dist/blender-cel-fill-v0.4.0.zip`, `78.6 KB`)** — zero-pip 1-click extension (`blender_manifest.toml`, GPL-3.0-or-later) generating Chaikin-smoothed, depth-ordered vector fill polygons (with visibility-safe Eberly transparent hole cutouts), single-region `Check` contour stepping, and per-object linked `CelFill_*` materials on `Cel Fill Flats`.
+- **Krita 5.3 Animation DockWidget (`dist/krita-cel-fill-v0.4.0.zip`, `72.0 KB`)** — zero-pip, zero-NumPy, zero-Pillow 1-click `.zip` plugin with live Linked Palette recoloring, `Cel Fill Barriers`, `kage-sen` absorption/auto-shading, hold-preserving line-keyframe mode, one-region-at-a-time `Check` stepping, and animated `Cel Fill Shadows`.
+- **Blender 5.2 Grease Pencil v3 Extension (`dist/blender-cel-fill-v0.4.0.zip`, `92.3 KB`)** — zero-pip 1-click extension (`blender_manifest.toml`, GPL-3.0-or-later) generating Chaikin-smoothed, depth-ordered vector fill polygons (with visibility-safe Eberly transparent hole cutouts), single-region `Check` contour stepping, and per-object linked `CelFill_*` materials on `Cel Fill Flats`.
 
 ## Quickstart
 
@@ -99,7 +99,7 @@ import {
   exportLayeredPsd,
 } from "cel-fill-core";
 
-await initWasm(); // 43 KB WASM; omit to use bit-exact pure-TS fallback
+await initWasm(); // 41.6 KiB WASM-SIMD128; omit to use bit-exact pure-TS fallback
 let cache = analyzeShot(lineGrays, width, height, { maxGapPx: 8 });
 const barrierMask = rasterizeBarrierStrokes([{ points: [[120, 48], [150, 48]] }], width, height);
 cache = updateFrameInShot(cache, 0, lineGrays[0], { barrierMask });
@@ -122,10 +122,10 @@ Download ready-to-install `.zip` archives from [GitHub Releases (`v0.4.0`)](http
 
 ## Development & Verification
 ```bash
-# Rebuild 43 KB WASM (requires clang + wasm-ld), Studio bundle, and 1-click plugin ZIPs
+# Rebuild 41.6 KiB WASM-SIMD128 (requires clang + wasm-ld), Studio bundle, and 1-click plugin ZIPs
 ./scripts/build_wasm.sh && ./scripts/build_web.sh && python3 scripts/build_plugins.py
 
-# Run TypeScript + WASM unit tests (9/9)
+# Run TypeScript + WASM unit tests (10/10)
 (cd packages/cel-fill-core && npm install && npm run typecheck && npm run build && npm test)
 
 # Run 5-way parity, PSD/exporter, Krita PluginImporter, and Blender GPv3 tests (20/20)

@@ -1,5 +1,5 @@
-// Freestanding WASM pixel backend loader (compiled from python/cel_fill/_accel.c).
-// Delivers ~100-120 ms/f 1080p shot analysis with 0-pixel-diff parity against Python/C99 and pixel.ts.
+// Freestanding WASM-SIMD128 pixel backend loader (compiled from python/cel_fill/_accel.c).
+// Delivers <= 20 ms/f 1080p shot analysis with 0-pixel-diff parity against Python/C99 and pixel.ts.
 var __rewriteRelativeImportExtension = (this && this.__rewriteRelativeImportExtension) || function (path, preserveJsx) {
     if (typeof path === "string" && /^\.\.?\//.test(path)) {
         return path.replace(/\.(tsx)$|((?:\.d)?)((?:\.[^./]+?)?)\.([cm]?)ts$/i, function (m, tsx, d, ext, cm) {
@@ -21,7 +21,7 @@ export const pureTsBackend = {
 };
 const MAX_REGIONS_MATRIX = 4096;
 function cfDimsOk(W, H) {
-    return W > 0 && H > 0 && W <= 30000 && H <= 30000 && W * H <= 67108864;
+    return Number.isInteger(W) && Number.isInteger(H) && W > 0 && H > 0 && W <= 30000 && H <= 30000 && W * H <= 67108864;
 }
 function assertMatrixBound(nA, nB, label) {
     if (nA <= 0 || nB <= 0 || nA > MAX_REGIONS_MATRIX || nB > MAX_REGIONS_MATRIX) {
@@ -103,10 +103,10 @@ function createWasmBackend(ex) {
                 const pBar = userBarrier != null ? ex.cf_wasm_alloc(N) : 0;
                 const pRm = ex.cf_wasm_alloc(N * 4);
                 const pEdt = ex.cf_wasm_alloc(N * 4);
-                new Uint8Array(ex.memory.buffer, pInk, N).set(isInk);
-                new Uint8Array(ex.memory.buffer, pAlpha, N).set(inkAlpha);
+                new Uint8Array(ex.memory.buffer, pInk, N).set(isInk.subarray(0, N));
+                new Uint8Array(ex.memory.buffer, pAlpha, N).set(inkAlpha.subarray(0, N));
                 if (pBar && userBarrier)
-                    new Uint8Array(ex.memory.buffer, pBar, N).set(userBarrier);
+                    new Uint8Array(ex.memory.buffer, pBar, N).set(userBarrier.subarray(0, N));
                 const nRegions = ex.cf_segment_frame_barrier(pInk, pAlpha, pBar, pRm, pEdt, W, H, maxGapPx, sliverMaxArea);
                 const regionMap = new Int32Array(ex.memory.buffer, pRm, N).slice();
                 const edtSqOut = new Int32Array(ex.memory.buffer, pEdt, N).slice();
@@ -117,7 +117,13 @@ function createWasmBackend(ex) {
             }
         },
         computeCoarseFlow(edtA, edtB, W, H, initDx4, initDy4) {
+            if (!cfDimsOk(W, H)) {
+                throw new RangeError(`computeCoarseFlow invalid dimensions: ${W}x${H}`);
+            }
             const N = W * H;
+            if (edtA.length < N || edtB.length < N) {
+                throw new RangeError(`computeCoarseFlow buffer length < ${N}`);
+            }
             const W4 = (W + 3) >> 2;
             const H4 = (H + 3) >> 2;
             const N4 = W4 * H4;
@@ -127,8 +133,8 @@ function createWasmBackend(ex) {
                 const pB = ex.cf_wasm_alloc(N * 4);
                 const pFx = ex.cf_wasm_alloc(N4 * 4);
                 const pFy = ex.cf_wasm_alloc(N4 * 4);
-                new Int32Array(ex.memory.buffer, pA, N).set(edtA);
-                new Int32Array(ex.memory.buffer, pB, N).set(edtB);
+                new Int32Array(ex.memory.buffer, pA, N).set(edtA.subarray(0, N));
+                new Int32Array(ex.memory.buffer, pB, N).set(edtB.subarray(0, N));
                 ex.cf_compute_coarse_flow(pA, pB, pFx, pFy, W, H, initDx4, initDy4);
                 const flowX = new Float32Array(ex.memory.buffer, pFx, N4).slice();
                 const flowY = new Float32Array(ex.memory.buffer, pFy, N4).slice();
@@ -139,8 +145,14 @@ function createWasmBackend(ex) {
             }
         },
         regionStatsAndRag(regionMap, W, H, nRegions) {
+            if (!cfDimsOk(W, H)) {
+                throw new RangeError(`regionStatsAndRag invalid dimensions: ${W}x${H}`);
+            }
             assertMatrixBound(nRegions, nRegions, "RAG");
             const N = W * H;
+            if (regionMap.length < N) {
+                throw new RangeError(`regionStatsAndRag buffer length < ${N}`);
+            }
             const mark = ex.cf_wasm_mark();
             try {
                 const pRm = ex.cf_wasm_alloc(N * 4);
@@ -150,7 +162,7 @@ function createWasmBackend(ex) {
                 const pBbox = ex.cf_wasm_alloc(nRegions * 16);
                 const pPerim = ex.cf_wasm_alloc(nRegions * 4);
                 const pRag = ex.cf_wasm_alloc(nRegions * nRegions * 4);
-                new Int32Array(ex.memory.buffer, pRm, N).set(regionMap);
+                new Int32Array(ex.memory.buffer, pRm, N).set(regionMap.subarray(0, N));
                 ex.cf_region_stats_and_rag(pRm, W, H, nRegions, pArea, pSx, pSy, pBbox, pPerim, pRag);
                 const area = new Int32Array(ex.memory.buffer, pArea, nRegions).slice();
                 const sumX = new Float64Array(ex.memory.buffer, pSx, nRegions).slice();
@@ -165,9 +177,15 @@ function createWasmBackend(ex) {
             }
         },
         warpedOverlap(rmA, rmB, flowX, flowY, W, H, nA, nB) {
+            if (!cfDimsOk(W, H)) {
+                throw new RangeError(`warpedOverlap invalid dimensions: ${W}x${H}`);
+            }
             assertMatrixBound(nA, nB, "warpedOverlap");
             const N = W * H;
-            const N4 = flowX.length;
+            const N4 = ((W + 3) >> 2) * ((H + 3) >> 2);
+            if (rmA.length < N || rmB.length < N || flowX.length < N4 || flowY.length < N4) {
+                throw new RangeError(`warpedOverlap buffer length too small`);
+            }
             const mark = ex.cf_wasm_mark();
             try {
                 const pA = ex.cf_wasm_alloc(N * 4);
@@ -175,10 +193,10 @@ function createWasmBackend(ex) {
                 const pFx = ex.cf_wasm_alloc(N4 * 4);
                 const pFy = ex.cf_wasm_alloc(N4 * 4);
                 const pOv = ex.cf_wasm_alloc(nA * nB * 4);
-                new Int32Array(ex.memory.buffer, pA, N).set(rmA);
-                new Int32Array(ex.memory.buffer, pB, N).set(rmB);
-                new Float32Array(ex.memory.buffer, pFx, N4).set(flowX);
-                new Float32Array(ex.memory.buffer, pFy, N4).set(flowY);
+                new Int32Array(ex.memory.buffer, pA, N).set(rmA.subarray(0, N));
+                new Int32Array(ex.memory.buffer, pB, N).set(rmB.subarray(0, N));
+                new Float32Array(ex.memory.buffer, pFx, N4).set(flowX.subarray(0, N4));
+                new Float32Array(ex.memory.buffer, pFy, N4).set(flowY.subarray(0, N4));
                 ex.cf_warped_overlap(pA, pB, pFx, pFy, W, H, nA, nB, pOv);
                 return new Int32Array(ex.memory.buffer, pOv, nA * nB).slice();
             }
@@ -199,6 +217,139 @@ function createWasmBackend(ex) {
                 new Int32Array(ex.memory.buffer, pLbl, N).set(labels.subarray(0, N));
                 ex.cf_compute_cel_shadow(pLbl, W, H, lightX, lightY, widthPx, softness, pOut);
                 return new Uint8Array(ex.memory.buffer, pOut, N).slice();
+            }
+            finally {
+                ex.cf_wasm_reset(mark);
+            }
+        },
+        analyzeShotResident(inputs, params, onFrame, getInitFlow, onPair) {
+            const { W, H, isRgba, maxGapPx, inkThreshold, denoiseMode, sliverMaxArea, chromaThresh, kageMaskFlags, barrierMasks } = params;
+            if (!Number.isInteger(W) || !Number.isInteger(H) || !cfDimsOk(W, H)) {
+                throw new RangeError(`analyzeShotResident invalid dimensions: ${W}x${H}`);
+            }
+            const N = W * H;
+            const expectLen = isRgba ? N * 4 : N;
+            const W4 = (W + 3) >> 2;
+            const H4 = (H + 3) >> 2;
+            const N4 = W4 * H4;
+            const T = inputs.length;
+            const outFrames = new Array(T);
+            const mark = ex.cf_wasm_mark();
+            try {
+                const pIn = ex.cf_wasm_alloc(expectLen);
+                const pAlpha = ex.cf_wasm_alloc(N);
+                const pInk = ex.cf_wasm_alloc(N);
+                const pMainAlpha = isRgba ? ex.cf_wasm_alloc(N) : pAlpha;
+                const pKage = isRgba ? ex.cf_wasm_alloc(N) : 0;
+                const pBar = ex.cf_wasm_alloc(N);
+                let pRmCur = ex.cf_wasm_alloc(N * 4);
+                const pEdtCur = ex.cf_wasm_alloc(N * 4);
+                let pRmPrev = T > 1 ? ex.cf_wasm_alloc(N * 4) : 0;
+                const pyrBytes = T > 1 ? ex.cf_flow_pyr_bytes(W, H) : 0;
+                let pPyrCur = T > 1 ? ex.cf_wasm_alloc(pyrBytes) : 0;
+                let pPyrPrev = T > 1 ? ex.cf_wasm_alloc(pyrBytes) : 0;
+                const pFx = T > 1 ? ex.cf_wasm_alloc(N4 * 4) : 0;
+                const pFy = T > 1 ? ex.cf_wasm_alloc(N4 * 4) : 0;
+                let prevNRegions = 0;
+                for (let t = 0; t < T; t++) {
+                    const buf = inputs[t];
+                    if (buf.length !== expectLen) {
+                        throw new RangeError(`Frame ${t} length (${buf.length}) does not match expected (${expectLen})`);
+                    }
+                    let bm = null;
+                    if (barrierMasks instanceof Map)
+                        bm = barrierMasks.get(t) ?? null;
+                    else if (Array.isArray(barrierMasks) && t < barrierMasks.length)
+                        bm = barrierMasks[t] ?? null;
+                    if (bm != null && bm.length !== N) {
+                        throw new RangeError(`barrierMask length (${bm.length}) does not match frame (${N})`);
+                    }
+                    new Uint8Array(ex.memory.buffer, pIn, expectLen).set(buf);
+                    if (bm != null)
+                        new Uint8Array(ex.memory.buffer, pBar, N).set(bm);
+                    if (isRgba) {
+                        ex.cf_extract_kage_sen(pIn, pMainAlpha, pAlpha, pInk, pKage, W, H, inkThreshold, chromaThresh, kageMaskFlags);
+                    }
+                    else {
+                        ex.cf_extract_ink(pIn, pAlpha, pInk, W, H, inkThreshold, denoiseMode);
+                    }
+                    const nRegions = ex.cf_segment_frame_barrier(pInk, pAlpha, bm != null ? pBar : 0, pRmCur, pEdtCur, W, H, maxGapPx, sliverMaxArea);
+                    assertMatrixBound(nRegions, nRegions, "RAG");
+                    if (T > 1)
+                        ex.cf_build_flow_pyr(pEdtCur, W, H, pPyrCur);
+                    const stepMark = ex.cf_wasm_mark();
+                    let frameObj;
+                    try {
+                        const pArea = ex.cf_wasm_alloc(nRegions * 4);
+                        const pSx = ex.cf_wasm_alloc(nRegions * 8);
+                        const pSy = ex.cf_wasm_alloc(nRegions * 8);
+                        const pBbox = ex.cf_wasm_alloc(nRegions * 16);
+                        const pPerim = ex.cf_wasm_alloc(nRegions * 4);
+                        const pRag = ex.cf_wasm_alloc(nRegions * nRegions * 4);
+                        const pOpen = ex.cf_wasm_alloc(nRegions * 4);
+                        ex.cf_region_stats_and_rag(pRmCur, W, H, nRegions, pArea, pSx, pSy, pBbox, pPerim, pRag);
+                        ex.cf_open_areas(pRmCur, pMainAlpha, pArea, W, H, nRegions, inkThreshold, pOpen);
+                        const mem = ex.memory.buffer;
+                        const inkAlpha = new Uint8Array(mem, pMainAlpha, N).slice();
+                        const regionMap = new Int32Array(mem, pRmCur, N).slice();
+                        const edtSqOut = new Int32Array(mem, pEdtCur, N).slice();
+                        const area = new Int32Array(mem, pArea, nRegions);
+                        const sumX = new Float64Array(mem, pSx, nRegions);
+                        const sumY = new Float64Array(mem, pSy, nRegions);
+                        const bbox = new Int32Array(mem, pBbox, nRegions * 4);
+                        const perim = new Int32Array(mem, pPerim, nRegions);
+                        const ragCounts = new Int32Array(mem, pRag, nRegions * nRegions);
+                        const openAreas = new Int32Array(mem, pOpen, nRegions).slice();
+                        const kageType = isRgba ? new Uint8Array(mem, pKage, N).slice() : null;
+                        frameObj = onFrame(t, {
+                            inkAlpha,
+                            regionMap,
+                            edtSqOut,
+                            nRegions,
+                            area,
+                            sumX,
+                            sumY,
+                            bbox,
+                            perim,
+                            ragCounts,
+                            openAreas,
+                            kageType,
+                        });
+                        outFrames[t] = frameObj;
+                    }
+                    finally {
+                        ex.cf_wasm_reset(stepMark);
+                    }
+                    if (t > 0) {
+                        assertMatrixBound(prevNRegions, nRegions, "warpedOverlap");
+                        const [initDx4, initDy4] = getInitFlow(t - 1, outFrames[t - 1], frameObj);
+                        const pairMark = ex.cf_wasm_mark();
+                        try {
+                            const ovLen = prevNRegions * nRegions;
+                            const pOvFwd = ex.cf_wasm_alloc(ovLen * 4);
+                            const pOvBwd = ex.cf_wasm_alloc(ovLen * 4);
+                            ex.cf_compute_coarse_flow_pyr(pPyrPrev, pPyrCur, pFx, pFy, W, H, initDx4, initDy4);
+                            ex.cf_warped_overlap(pRmPrev, pRmCur, pFx, pFy, W, H, prevNRegions, nRegions, pOvFwd);
+                            ex.cf_compute_coarse_flow_pyr(pPyrCur, pPyrPrev, pFx, pFy, W, H, -initDx4, -initDy4);
+                            ex.cf_warped_overlap(pRmCur, pRmPrev, pFx, pFy, W, H, nRegions, prevNRegions, pOvBwd);
+                            const memPair = ex.memory.buffer;
+                            const fwdOv = new Int32Array(memPair, pOvFwd, ovLen);
+                            const bwdOv = new Int32Array(memPair, pOvBwd, ovLen);
+                            onPair(t - 1, fwdOv, bwdOv);
+                        }
+                        finally {
+                            ex.cf_wasm_reset(pairMark);
+                        }
+                    }
+                    const tmpRm = pRmPrev;
+                    pRmPrev = pRmCur;
+                    pRmCur = tmpRm;
+                    const tmpPyr = pPyrPrev;
+                    pPyrPrev = pPyrCur;
+                    pPyrCur = tmpPyr;
+                    prevNRegions = nRegions;
+                }
+                return outFrames;
             }
             finally {
                 ex.cf_wasm_reset(mark);

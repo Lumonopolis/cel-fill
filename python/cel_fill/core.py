@@ -129,7 +129,13 @@ def _load_accel() -> ctypes.CDLL:
         lib.cf_segment_frame_barrier.argtypes = [u8p, u8p, u8p, i32p, i32p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
         lib.cf_segment_frame_barrier.restype = ctypes.c_int
         lib.cf_compute_coarse_flow.argtypes = [i32p, i32p, f32p, f32p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+        lib.cf_flow_pyr_bytes.argtypes = [ctypes.c_int, ctypes.c_int]
+        lib.cf_flow_pyr_bytes.restype = ctypes.c_int
+        lib.cf_build_flow_pyr.argtypes = [i32p, ctypes.c_int, ctypes.c_int, u8p]
+        lib.cf_compute_coarse_flow_pyr.argtypes = [u8p, u8p, f32p, f32p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
         lib.cf_region_stats_and_rag.argtypes = [i32p, ctypes.c_int, ctypes.c_int, ctypes.c_int, i32p, f64p, f64p, i32p, i32p, i32p]
+        lib.cf_open_areas.argtypes = [i32p, u8p, i32p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, i32p]
+        lib.cf_hungarian_f64.argtypes = [f64p, ctypes.c_int, ctypes.c_int, i32p]
         lib.cf_warped_overlap.argtypes = [i32p, i32p, f32p, f32p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, i32p]
         lib.cf_compute_cel_shadow.argtypes = [
             i32p, ctypes.c_int, ctypes.c_int,
@@ -140,76 +146,34 @@ def _load_accel() -> ctypes.CDLL:
         return lib
 
 
+def _hungarian_np(cost_np: np.ndarray) -> list[int]:
+    n, m = cost_np.shape
+    if n == 0:
+        return []
+    if m == 0:
+        return [-1] * n
+    c_arr = np.ascontiguousarray(cost_np, dtype=np.float64)
+    out = np.empty(n, dtype=np.int32)
+    _load_accel().cf_hungarian_f64(
+        c_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        int(n), int(m),
+        out.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+    )
+    return out.tolist()
+
+
 def _hungarian(cost: list[list[float]]) -> list[int]:
-    """Exact pure-Python/TS-portable Hungarian algorithm for rectangular cost matrix (n_rows <= n_cols).
-    Returns row_assign[i] = assigned col j (or -1). Deterministic, zero external deps.
-    """
+    """Exact Hungarian algorithm for rectangular cost matrix (C99-accelerated, bit-identical to pure-Python/TS)."""
     n = len(cost)
     if n == 0:
         return []
     m = len(cost[0])
-    transposed = False
-    if n > m:
-        cost = [[cost[i][j] for i in range(n)] for j in range(m)]
-        n, m = m, n
-        transposed = True
-
-    u = [0.0] * (n + 1)
-    v = [0.0] * (m + 1)
-    p = [0] * (m + 1)
-    way = [0] * (m + 1)
-
-    for i in range(1, n + 1):
-        p[0] = i
-        j0 = 0
-        minv = [1e18] * (m + 1)
-        used = [False] * (m + 1)
-        while True:
-            used[j0] = True
-            i0 = p[j0]
-            delta = 1e18
-            j1 = 0
-            row_i0 = cost[i0 - 1]
-            for j in range(1, m + 1):
-                if not used[j]:
-                    cur = row_i0[j - 1] - u[i0] - v[j]
-                    if cur < minv[j]:
-                        minv[j] = cur
-                        way[j] = j0
-                    if minv[j] < delta:
-                        delta = minv[j]
-                        j1 = j
-            for j in range(m + 1):
-                if used[j]:
-                    u[p[j]] += delta
-                    v[j] -= delta
-                else:
-                    minv[j] -= delta
-            j0 = j1
-            if p[j0] == 0:
-                break
-        while True:
-            j1 = way[j0]
-            p[j0] = p[j1]
-            j0 = j1
-            if j0 == 0:
-                break
-
-    if not transposed:
-        ans = [-1] * n
-        for j in range(1, m + 1):
-            if p[j] > 0:
-                ans[p[j] - 1] = j - 1
-        return ans
-    else:
-        ans = [-1] * m
-        for j in range(1, m + 1):
-            if p[j] > 0:
-                ans[j - 1] = p[j] - 1
-        return ans
+    if m == 0:
+        return [-1] * n
+    return _hungarian_np(np.asarray(cost, dtype=np.float64))
 
 
-@dataclass
+@dataclass(slots=True)
 class RegionInfo:
     rid: int
     area: int
@@ -229,7 +193,7 @@ class RegionInfo:
     neighbors: dict[int, float]
 
 
-@dataclass
+@dataclass(slots=True)
 class ObjectInfo:
     comp_id: int
     region_ids: list[int]
@@ -239,7 +203,7 @@ class ObjectInfo:
     bbox: tuple[float, float, float, float]
 
 
-@dataclass
+@dataclass(slots=True)
 class FrameAnalysis:
     width: int
     height: int
@@ -257,7 +221,7 @@ class FrameAnalysis:
     open_areas: list[int] = field(default_factory=list)
 
 
-@dataclass
+@dataclass(slots=True)
 class TransitionEdge:
     src: int
     dst: int
@@ -268,7 +232,7 @@ class TransitionEdge:
     recall_src: float = 0.0
 
 
-@dataclass
+@dataclass(slots=True)
 class ShotGraphCache:
     width: int
     height: int
@@ -289,7 +253,7 @@ class ShotGraphCache:
     kage_mask_flags: int = 7
 
 
-@dataclass
+@dataclass(slots=True)
 class PropagationResult:
     region_labels: list[np.ndarray]
     region_conf: list[np.ndarray]
@@ -640,16 +604,23 @@ def _finish_frame_analysis(
 
     adj_lists: list[list[int]] = [[] for _ in range(n_regions)]
     nb_dicts: list[dict[int, float]] = [{} for _ in range(n_regions)]
+    rag_list = rag_counts.tolist()
     for r in range(n_regions):
-        row = rag_counts[r]
-        tot = int(np.sum(row))
-        nz = np.nonzero(row)[0]
-        adj_lists[r] = [int(j) for j in nz]
-        if tot > 0:
-            nb_dicts[r] = {int(j): float(row[j]) / float(tot) for j in nz}
+        row = rag_list[r]
+        nz = [j for j, c in enumerate(row) if c > 0]
+        adj_lists[r] = nz
+        if nz:
+            tot = float(sum(row[j] for j in nz))
+            nb_dicts[r] = {j: row[j] / tot for j in nz}
 
     idom, depth = _compute_dominator_tree(n_regions, adj_lists)
     comp_ids, n_comps = _fg_connected_objects(n_regions, adj_lists)
+
+    area_list = area.tolist()
+    sx_list = sum_x.tolist()
+    sy_list = sum_y.tolist()
+    bbox_list = bbox.tolist()
+    perim_list = perim.tolist()
 
     comp_bbox = [[float(W), float(H), 0.0, 0.0] for _ in range(n_comps + 1)]
     comp_area = [0.0] * (n_comps + 1)
@@ -659,13 +630,15 @@ def _finish_frame_analysis(
     for r in range(1, n_regions):
         c = comp_ids[r]
         comp_rids[c].append(r)
-        comp_area[c] += float(area[r])
-        comp_sx[c] += float(sum_x[r])
-        comp_sy[c] += float(sum_y[r])
-        if bbox[r, 0] < comp_bbox[c][0]: comp_bbox[c][0] = float(bbox[r, 0])
-        if bbox[r, 1] < comp_bbox[c][1]: comp_bbox[c][1] = float(bbox[r, 1])
-        if bbox[r, 2] > comp_bbox[c][2]: comp_bbox[c][2] = float(bbox[r, 2])
-        if bbox[r, 3] > comp_bbox[c][3]: comp_bbox[c][3] = float(bbox[r, 3])
+        comp_area[c] += float(area_list[r])
+        comp_sx[c] += sx_list[r]
+        comp_sy[c] += sy_list[r]
+        bx0, by0, bx1, by1 = bbox_list[r]
+        cb = comp_bbox[c]
+        if bx0 < cb[0]: cb[0] = float(bx0)
+        if by0 < cb[1]: cb[1] = float(by0)
+        if bx1 > cb[2]: cb[2] = float(bx1)
+        if by1 > cb[3]: cb[3] = float(by1)
 
     objects: list[ObjectInfo] = []
     for c in range(1, n_comps + 1):
@@ -685,11 +658,11 @@ def _finish_frame_analysis(
         )
 
     if n_regions > 1:
-        fg_x0 = float(np.min(bbox[1:, 0]))
-        fg_y0 = float(np.min(bbox[1:, 1]))
-        fg_x1 = float(np.max(bbox[1:, 2]))
-        fg_y1 = float(np.max(bbox[1:, 3]))
-        fg_area = float(np.sum(area[1:]))
+        fg_x0 = float(min(bbox_list[r][0] for r in range(1, n_regions)))
+        fg_y0 = float(min(bbox_list[r][1] for r in range(1, n_regions)))
+        fg_x1 = float(max(bbox_list[r][2] for r in range(1, n_regions)))
+        fg_y1 = float(max(bbox_list[r][3] for r in range(1, n_regions)))
+        fg_area = float(sum(area_list[1:]))
     else:
         fg_x0, fg_y0, fg_x1, fg_y1, fg_area = 0.0, 0.0, float(W), float(H), 1.0
 
@@ -698,13 +671,13 @@ def _finish_frame_analysis(
 
     regions: list[RegionInfo] = []
     for r in range(n_regions):
-        a = int(area[r])
-        cx = float(sum_x[r] / a) if a > 0 else 0.0
-        cy = float(sum_y[r] / a) if a > 0 else 0.0
-        x0, y0, x1, y1 = int(bbox[r, 0]), int(bbox[r, 1]), int(bbox[r, 2]), int(bbox[r, 3])
+        a = area_list[r]
+        cx = sx_list[r] / a if a > 0 else 0.0
+        cy = sy_list[r] / a if a > 0 else 0.0
+        x0, y0, x1, y1 = bbox_list[r]
         bw = max(1.0, float(x1 - x0 + 1))
         bh = max(1.0, float(y1 - y0 + 1))
-        p = max(1, int(perim[r]))
+        p = max(1, perim_list[r])
         comp = min(1.0, 4.0 * math.pi * float(a) / float(p * p))
         aspect = math.log(bw / bh)
         c = comp_ids[r]
@@ -726,8 +699,15 @@ def _finish_frame_analysis(
         )
 
     kage_borders = _compute_kage_border_channels(region_map, kage_map) if kage_map is not None else {}
-    open_mask = display_ink_alpha < int(ink_threshold)
-    open_areas = np.bincount(region_map[open_mask], minlength=n_regions).astype(np.int32).tolist()
+    open_arr = np.empty(n_regions, dtype=np.int32)
+    lib.cf_open_areas(
+        region_map.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+        display_ink_alpha.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+        area.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+        W, H, n_regions, int(ink_threshold),
+        open_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+    )
+    open_areas = open_arr.tolist()
     return FrameAnalysis(
         width=W, height=H, n_regions=n_regions, region_map=region_map,
         ink_alpha=display_ink_alpha, edt_sq=edt_sq, fg_bbox=(fg_x0, fg_y0, fg_x1, fg_y1),
@@ -824,115 +804,176 @@ def _build_pair_transitions(
         overlap.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
     )
 
+    ov_list = overlap.tolist()
+    fa_regs = fa.regions
+    fb_regs = fb.regions
+    _exp = math.exp
+    _log = math.log
+    _hypot = math.hypot
+    rb_s_list = [a if a > 1.0 else 1.0 for a in (float(fb_regs[s].area) * 0.25 for s in range(nb))]
     intact_main: dict[int, int] = {}
     for r in range(1, na):
-        ra_s = max(1.0, float(fa.regions[r].area) * 0.25)
+        ra_a = fa_regs[r].area
+        ra_s = float(ra_a) * 0.25
+        if ra_s < 1.0:
+            ra_s = 1.0
         best_s, best_iou = -1, 0.0
-        for s in np.nonzero(overlap[r])[0]:
-            s_i = int(s)
-            if s_i <= 0:
+        ov_r = ov_list[r]
+        for s_i in range(1, nb):
+            ov_i = ov_r[s_i]
+            if ov_i <= 0:
                 continue
-            ov = float(overlap[r, s_i])
-            rb_s = max(1.0, float(fb.regions[s_i].area) * 0.25)
-            iou = ov / max(1.0, ra_s + rb_s - ov)
+            ov = float(ov_i)
+            den = ra_s + rb_s_list[s_i] - ov
+            iou = ov / (den if den > 1.0 else 1.0)
             if iou > best_iou:
                 best_iou = iou
                 best_s = s_i
-        if best_s > 0 and best_iou >= 0.45 and fb.regions[best_s].area >= 0.78 * fa.regions[r].area:
+        if best_s > 0 and best_iou >= 0.45 and fb_regs[best_s].area >= 0.78 * ra_a:
             intact_main[r] = best_s
 
-    row_sums = np.maximum(1, np.sum(overlap, axis=1))
-    col_sums = np.maximum(1, np.sum(overlap, axis=0))
-    diag = math.hypot(fa.width, fa.height)
+    row_sums = [s if s > 1 else 1 for s in (sum(row) for row in ov_list)]
+    col_sums = [c if c > 1 else 1 for c in np.sum(overlap, axis=0).tolist()]
+    diag = _hypot(fa.width, fa.height)
+    inv_diag = 1.0 / (diag if diag > 1.0 else 1.0)
     edges_out: list[list[TransitionEdge]] = [[] for _ in range(na)]
 
     bg_edges: list[TransitionEdge] = []
     kbc_b = fb.kage_border_channels
+    ov0 = ov_list[0]
     for s in range(1, nb):
-        bg_ov = float(overlap[0, s])
+        bg_ov = float(ov0[s])
         if bg_ov < 8.0:
             continue
-        if kbc_b and any((s, nb_r) in kbc_b for nb_r in fb.regions[s].neighbors):
+        if kbc_b and any((s, nb_r) in kbc_b for nb_r in fb_regs[s].neighbors):
             continue
-        fg_ov = float(col_sums[s] - overlap[0, s]) if int(col_sums[s]) > int(overlap[0, s]) else 0.0
-        rb_s = max(1.0, float(fb.regions[s].area) * 0.25)
-        denom = max(rb_s, bg_ov + fg_ov)
+        cs_s = col_sums[s]
+        fg_ov = float(cs_s - ov0[s]) if cs_s > ov0[s] else 0.0
+        rb_s = rb_s_list[s]
+        bf_sum = bg_ov + fg_ov
+        denom = rb_s if rb_s > bf_sum else bf_sum
         bg_frac = bg_ov / denom
         fg_frac = fg_ov / denom
         if bg_frac >= 0.52 and fg_frac < 0.28:
-            sc = min(0.92, 0.75 * bg_frac + 0.17)
+            sc = 0.75 * bg_frac + 0.17
+            if sc > 0.92:
+                sc = 0.92
             bg_edges.append(TransitionEdge(src=0, dst=s, score=sc, iou=bg_frac, recall_dst=bg_frac, is_disocclusion=False, recall_src=bg_frac))
     bg_edges.sort(key=lambda e: e.score, reverse=True)
     edges_out[0] = bg_edges
 
     kbc_a = fa.kage_border_channels
     for r in range(1, na):
-        ra = fa.regions[r]
-        ra_s = max(1.0, float(ra.area) * 0.25)
+        ra = fa_regs[r]
+        ra_area = float(ra.area)
+        ra_area_pos = ra_area if ra_area > 1.0 else 1.0
+        ra_s = ra_area * 0.25
+        if ra_s < 1.0:
+            ra_s = 1.0
         cand: list[TransitionEdge] = []
-        nz = set(int(s) for s in np.nonzero(overlap[r])[0] if s >= 1)
+        ov_r = ov_list[r]
+        nz_list: list[int] = []
+        max_ov = 0
+        for s in range(1, nb):
+            ov_i = ov_r[s]
+            if ov_i > 0:
+                nz_list.append(s)
+                if ov_i > max_ov:
+                    max_ov = ov_i
 
-        max_ov = int(np.max(overlap[r, 1:])) if nb > 1 else 0
         if max_ov < 0.20 * ra_s:
+            nz_list = []
+            ra_d, ra_rx, ra_ry = ra.depth, ra.rel_x, ra.rel_y
             for s in range(1, nb):
-                rb = fb.regions[s]
-                if abs(ra.depth - rb.depth) <= 1 and math.hypot(ra.rel_x - rb.rel_x, ra.rel_y - rb.rel_y) < 0.18:
-                    nz.add(s)
+                if ov_r[s] > 0:
+                    nz_list.append(s)
+                else:
+                    rb = fb_regs[s]
+                    dd = ra_d - rb.depth
+                    if -1 <= dd <= 1:
+                        dx = ra_rx - rb.rel_x
+                        if -0.18 < dx < 0.18:
+                            dy = ra_ry - rb.rel_y
+                            if -0.18 < dy < 0.18 and _hypot(dx, dy) < 0.18:
+                                nz_list.append(s)
 
         r_main = intact_main.get(r, -1)
-        for s in sorted(nz):
-            rb = fb.regions[s]
-            ov = float(overlap[r, s])
-            rb_s = max(1.0, float(rb.area) * 0.25)
-            iou = ov / max(1.0, ra_s + rb_s - ov)
-            recall_src = ov / float(row_sums[r])
-            recall_dst = ov / max(1.0, min(rb_s, float(col_sums[s])))
+        rs_r = float(row_sums[r])
+        ra_d = ra.depth
+        ra_rx = ra.rel_x
+        ra_ry = ra.rel_y
+        ra_comp = ra.compactness
+        ra_asp = ra.aspect
+        ra_cx = ra.cx
+        ra_cy = ra.cy
+        r_main_area = fb_regs[r_main].area if r_main > 0 else 0
+        for s in nz_list:
+            rb = fb_regs[s]
+            ov = float(ov_r[s])
+            rb_s = rb_s_list[s]
+            den = ra_s + rb_s - ov
+            iou = ov / (den if den > 1.0 else 1.0)
+            recall_src = ov / rs_r
+            cs_f = float(col_sums[s])
+            m_rc = rb_s if rb_s < cs_f else cs_f
+            recall_dst = ov / (m_rc if m_rc > 1.0 else 1.0)
 
-            area_ratio = float(rb.area) / max(1.0, float(ra.area))
-            area_sim = math.exp(-abs(math.log(max(1e-4, area_ratio))) / 0.80)
-            comp_sim = math.exp(-abs(ra.compactness - rb.compactness) / 0.28)
-            asp_sim = math.exp(-abs(ra.aspect - rb.aspect) / 0.80)
-            rel_dist = math.hypot(ra.rel_x - rb.rel_x, ra.rel_y - rb.rel_y)
-            rel_sim = math.exp(-rel_dist / 0.15)
-            depth_sim = 1.0 if ra.depth == rb.depth else (0.70 if abs(ra.depth - rb.depth) == 1 else 0.35)
+            rb_area = float(rb.area)
+            area_ratio = rb_area / ra_area_pos
+            ar_c = area_ratio if area_ratio > 1e-4 else 1e-4
+            area_sim = _exp(-abs(_log(ar_c)) / 0.80)
+            comp_sim = _exp(-abs(ra_comp - rb.compactness) / 0.28)
+            asp_sim = _exp(-abs(ra_asp - rb.aspect) / 0.80)
+            rel_dist = _hypot(ra_rx - rb.rel_x, ra_ry - rb.rel_y)
+            rel_sim = _exp(-rel_dist / 0.15)
+            dd = abs(ra_d - rb.depth)
+            depth_sim = 1.0 if dd == 0 else (0.70 if dd == 1 else 0.35)
 
             is_disocc = (r_main > 0 and s != r_main)
             if is_disocc:
-                shrink = float(ra.area - fb.regions[r_main].area)
-                if shrink >= 0.45 * float(rb.area) and recall_dst >= 0.80 and (ov / rb_s) >= 0.78 and ov >= 16.0:
+                shrink = float(ra.area - r_main_area)
+                if shrink >= 0.45 * rb_area and recall_dst >= 0.80 and (ov / rb_s) >= 0.78 and ov >= 16.0:
                     is_disocc = False
 
             split_bonus = 0.0
             if not is_disocc:
-                if recall_dst > 0.58 and ov >= 8.0 and abs(ra.depth - rb.depth) <= 1 and area_ratio >= 0.08:
+                if recall_dst > 0.58 and ov >= 8.0 and dd <= 1 and area_ratio >= 0.08:
                     split_bonus = 0.58 * recall_dst
-                if recall_src > 0.62 and ov >= 8.0 and area_ratio > 1.15 and ra.depth == rb.depth:
-                    split_bonus = max(split_bonus, 0.52 * recall_src)
+                if recall_src > 0.62 and ov >= 8.0 and area_ratio > 1.15 and dd == 0:
+                    sb2 = 0.52 * recall_src
+                    if sb2 > split_bonus:
+                        split_bonus = sb2
 
             geom_sim = 0.42 * rel_sim + 0.28 * area_sim + 0.15 * comp_sim + 0.15 * asp_sim
-            flow_term = max(iou, split_bonus)
-            score = (0.72 * flow_term + 0.28 * geom_sim * (0.35 + 0.65 * min(1.0, flow_term * 2.5))) * depth_sim
+            flow_term = iou if iou > split_bonus else split_bonus
+            ft25 = flow_term * 2.5
+            if ft25 > 1.0:
+                ft25 = 1.0
+            score = (0.72 * flow_term + 0.28 * geom_sim * (0.35 + 0.65 * ft25)) * depth_sim
 
             if is_disocc:
                 score *= 0.08
 
             if ov == 0.0:
-                abs_d = math.hypot(ra.cx - rb.cx, ra.cy - rb.cy) / max(1.0, diag)
-                score = 0.34 * rel_sim * area_sim * (0.5 + 0.5 * comp_sim) * depth_sim * math.exp(-abs_d / 0.20)
+                abs_d = _hypot(ra_cx - rb.cx, ra_cy - rb.cy) * inv_diag
+                score = 0.34 * rel_sim * area_sim * (0.5 + 0.5 * comp_sim) * depth_sim * _exp(-abs_d / 0.20)
                 if is_disocc:
                     score *= 0.08
 
             if score >= 0.05:
                 cand.append(TransitionEdge(src=r, dst=s, score=score, iou=iou, recall_dst=recall_dst, is_disocclusion=is_disocc, recall_src=recall_src))
 
-        bg_ov_r = float(overlap[r, 0])
+        bg_ov_r = float(ov_r[0])
         if bg_ov_r >= 8.0 and not (kbc_a and any((r, nb_r) in kbc_a for nb_r in ra.neighbors)):
-            fg_ov_r = float(row_sums[r] - overlap[r, 0]) if int(row_sums[r]) > int(overlap[r, 0]) else 0.0
-            denom_r = max(ra_s, bg_ov_r + fg_ov_r)
+            fg_ov_r = float(row_sums[r] - ov_r[0]) if row_sums[r] > ov_r[0] else 0.0
+            bf_r = bg_ov_r + fg_ov_r
+            denom_r = ra_s if ra_s > bf_r else bf_r
             bg_frac_r = bg_ov_r / denom_r
             fg_frac_r = fg_ov_r / denom_r
             if bg_frac_r >= 0.52 and fg_frac_r < 0.28:
-                sc_r = min(0.92, 0.75 * bg_frac_r + 0.17)
+                sc_r = 0.75 * bg_frac_r + 0.17
+                if sc_r > 0.92:
+                    sc_r = 0.92
                 cand.append(TransitionEdge(src=r, dst=0, score=sc_r, iou=bg_frac_r, recall_dst=bg_frac_r, is_disocclusion=False, recall_src=bg_frac_r))
 
         cand.sort(key=lambda e: e.score, reverse=True)
@@ -985,6 +1026,24 @@ def _precompute_object_relock_geom(
                     obj0_vel[o0.comp_id] = (0.5 * vx + 0.5 * pvx, 0.5 * vy + 0.5 * pvy)
                 obj0_last[o0.comp_id] = (t, best_ot.cx, best_ot.cy)
 
+    kf0_precomp = []
+    for _o0_idx, o0 in kf0_multi:
+        r0s = list(o0.region_ids)
+        n_r0 = len(r0s)
+        rx_b = np.array([fr0.regions[r0].rel_x for r0 in r0s], dtype=np.float64)[None, :]
+        ry_b = np.array([fr0.regions[r0].rel_y for r0 in r0s], dtype=np.float64)[None, :]
+        la_b = np.array([math.log(max(1e-5, fr0.regions[r0].rel_area)) for r0 in r0s], dtype=np.float64)[None, :]
+        cp_b = np.array([fr0.regions[r0].compactness for r0 in r0s], dtype=np.float64)[None, :]
+        as_b = np.array([fr0.regions[r0].aspect for r0 in r0s], dtype=np.float64)[None, :]
+        dp_b = np.array([fr0.regions[r0].depth for r0 in r0s], dtype=np.int32)[None, :]
+        p0_arr = np.array([0 if fr0.regions[r0].parent_id <= 0 else fr0.regions[r0].parent_id for r0 in r0s], dtype=np.int32)[None, :]
+        r0_nb_inv: dict[int, list[tuple[int, float]]] = {}
+        for rj_j, r0 in enumerate(r0s):
+            for knb, ev in fr0.regions[r0].neighbors.items():
+                if ev > 0.0:
+                    r0_nb_inv.setdefault(knb, []).append((rj_j, ev))
+        kf0_precomp.append((r0s, n_r0, rx_b, ry_b, la_b, cp_b, as_b, dp_b, p0_arr, r0_nb_inv))
+
     for t in range(1, T):
         ft = frames[t]
         cand_objs = [(idx, o) for idx, o in enumerate(ft.objects) if o.area >= 0.04 * ft.fg_area and len(o.region_ids) >= 3]
@@ -1006,61 +1065,61 @@ def _precompute_object_relock_geom(
                 d_ball = math.hypot(ot.cx - pred_x, ot.cy - pred_y) / diag
 
                 # Pure geometry + inclusion-tree + RAG-structure Hungarian mapping (rid_t -> rid_0!)
-                r0s = list(o0.region_ids)
+                r0s, n_r0, rx_b, ry_b, la_b, cp_b, as_b, dp_b, p0_arr, r0_nb_inv = kf0_precomp[j]
                 rts = list(ot.region_ids)
-                cost = [[0.0] * len(r0s) for _ in range(len(rts))]
-                for ri_i, rt in enumerate(rts):
-                    a = ft.regions[rt]
-                    log_ra = math.log(max(1e-5, a.rel_area))
-                    for rj_j, r0 in enumerate(r0s):
-                        b = fr0.regions[r0]
-                        log_rb = math.log(max(1e-5, b.rel_area))
-                        d_pos = math.hypot(a.rel_x - b.rel_x, a.rel_y - b.rel_y)
-                        d_area = abs(log_ra - log_rb)
-                        d_comp = abs(a.compactness - b.compactness)
-                        d_asp = abs(a.aspect - b.aspect)
-                        d_dep = 0.0 if a.depth == b.depth else (0.55 if abs(a.depth - b.depth) == 1 else 1.6)
-                        cost[ri_i][rj_j] = 2.6 * d_pos + 0.70 * d_area + 0.90 * d_comp + 0.35 * d_asp + d_dep
+                n_rt = len(rts)
+                ft_regs = ft.regions
+                rx_a = np.array([ft_regs[rt].rel_x for rt in rts], dtype=np.float64)[:, None]
+                ry_a = np.array([ft_regs[rt].rel_y for rt in rts], dtype=np.float64)[:, None]
+                la_a = np.array([math.log(max(1e-5, ft_regs[rt].rel_area)) for rt in rts], dtype=np.float64)[:, None]
+                cp_a = np.array([ft_regs[rt].compactness for rt in rts], dtype=np.float64)[:, None]
+                as_a = np.array([ft_regs[rt].aspect for rt in rts], dtype=np.float64)[:, None]
+                dp_a = np.array([ft_regs[rt].depth for rt in rts], dtype=np.int32)[:, None]
 
-                assign = _hungarian(cost)
+                ddp = np.abs(dp_a - dp_b)
+                d_dep_m = np.where(ddp == 0, 0.0, np.where(ddp == 1, 0.55, 1.6))
+                cost_np = (
+                    2.6 * np.hypot(rx_a - rx_b, ry_a - ry_b)
+                    + 0.70 * np.abs(la_a - la_b)
+                    + 0.90 * np.abs(cp_a - cp_b)
+                    + 0.35 * np.abs(as_a - as_b)
+                    + d_dep_m
+                )
+                assign = _hungarian_np(cost_np)
                 init_r0: dict[int, int] = {}
                 for ri_i, rj_j in enumerate(assign):
-                    if rj_j >= 0 and cost[ri_i][rj_j] < 1.35:
+                    if rj_j >= 0 and float(cost_np[ri_i, rj_j]) < 1.35:
                         init_r0[rts[ri_i]] = r0s[rj_j]
 
                 # Pass 2 RAG structural consistency refinement (pure rid_0 matching — independent of palette!)
-                cost2 = [[0.0] * len(r0s) for _ in range(len(rts))]
+                pm0_arr = np.array([0 if ft_regs[rt].parent_id <= 0 else init_r0.get(ft_regs[rt].parent_id, -1) for rt in rts], dtype=np.int32)[:, None]
+                parent_pen_m = np.where((pm0_arr < 0) | (pm0_arr == p0_arr), 0.0, 0.70)
+                inter_m = np.zeros((n_rt, n_r0), dtype=np.float64)
                 for ri_i, rt in enumerate(rts):
-                    a = ft.regions[rt]
                     nb_mapped: dict[int, float] = {}
-                    for nb, frac in a.neighbors.items():
+                    for nb, frac in ft_regs[rt].neighbors.items():
                         m0 = 0 if nb == 0 else init_r0.get(nb, -1)
                         if m0 >= 0:
                             nb_mapped[m0] = nb_mapped.get(m0, 0.0) + frac
-                    p_m0 = 0 if a.parent_id <= 0 else init_r0.get(a.parent_id, -1)
-                    for rj_j, r0 in enumerate(r0s):
-                        b = fr0.regions[r0]
-                        p0 = 0 if b.parent_id <= 0 else b.parent_id
-                        parent_pen = 0.0 if (p_m0 < 0 or p_m0 == p0) else 0.70
-                        inter = 0.0
-                        for k_r0, fv in nb_mapped.items():
-                            ev = b.neighbors.get(k_r0, 0.0)
-                            if ev > 0.0:
-                                inter += fv if fv < ev else ev
-                        cost2[ri_i][rj_j] = cost[ri_i][rj_j] + 0.85 * (1.0 - inter) + parent_pen
-
-                assign2 = _hungarian(cost2)
+                    for k_r0, fv in nb_mapped.items():
+                        hits = r0_nb_inv.get(k_r0)
+                        if hits:
+                            for rj_j, ev in hits:
+                                inter_m[ri_i, rj_j] += fv if fv < ev else ev
+                cost2_np = cost_np + 0.85 * (1.0 - inter_m) + parent_pen_m
+                assign2 = _hungarian_np(cost2_np)
                 rmap: dict[int, int] = {}
                 qual_sum = 0.0
                 for ri_i, rj_j in enumerate(assign2):
-                    if rj_j >= 0 and cost[ri_i][rj_j] < 1.55:
+                    if rj_j >= 0 and float(cost_np[ri_i, rj_j]) < 1.55:
                         rmap[rts[ri_i]] = r0s[rj_j]
-                        qual_sum += math.exp(-cost[ri_i][rj_j] * 0.75)
+                        qual_sum += math.exp(-float(cost_np[ri_i, rj_j]) * 0.75)
                     else:
-                        best_j = min(range(len(r0s)), key=lambda jj: cost2[ri_i][jj])
-                        if cost[ri_i][best_j] < 1.65:
+                        best_j = int(np.argmin(cost2_np[ri_i]))
+                        c_best = float(cost_np[ri_i, best_j])
+                        if c_best < 1.65:
                             rmap[rts[ri_i]] = r0s[best_j]
-                            qual_sum += math.exp(-cost[ri_i][best_j] * 0.75) * 0.8
+                            qual_sum += math.exp(-c_best * 0.75) * 0.8
                 qual = qual_sum / max(1, len(rts))
                 obj_maps[(i, j)] = (rmap, qual)
                 multi_char_w = 2.6 if len(kf0_multi) >= 2 else 0.35
@@ -1082,6 +1141,8 @@ def _compute_pair_graph(
     fb: FrameAnalysis,
     W: int,
     H: int,
+    pyr_a: np.ndarray | None = None,
+    pyr_b: np.ndarray | None = None,
 ) -> tuple[
     list[list[TransitionEdge]],
     list[list[TransitionEdge]],
@@ -1102,18 +1163,27 @@ def _compute_pair_graph(
     else:
         init_dx4, init_dy4 = 0, 0
 
-    lib.cf_compute_coarse_flow(
-        fa.edt_sq.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-        fb.edt_sq.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+    if pyr_a is None or pyr_b is None:
+        pbytes = int(lib.cf_flow_pyr_bytes(W, H))
+        if pyr_a is None:
+            pyr_a = np.empty(pbytes, dtype=np.uint8)
+            lib.cf_build_flow_pyr(fa.edt_sq.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)), W, H, pyr_a.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)))
+        if pyr_b is None:
+            pyr_b = np.empty(pbytes, dtype=np.uint8)
+            lib.cf_build_flow_pyr(fb.edt_sq.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)), W, H, pyr_b.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)))
+
+    lib.cf_compute_coarse_flow_pyr(
+        pyr_a.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+        pyr_b.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
         flow_x.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
         flow_y.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
         W, H, init_dx4, init_dy4,
     )
     fe = _build_pair_transitions(fa, fb, flow_x, flow_y)
 
-    lib.cf_compute_coarse_flow(
-        fb.edt_sq.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-        fa.edt_sq.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+    lib.cf_compute_coarse_flow_pyr(
+        pyr_b.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+        pyr_a.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
         flow_x.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
         flow_y.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
         W, H, -init_dx4, -init_dy4,
@@ -1192,12 +1262,20 @@ def analyze_shot(
     fwd_in: list[list[list[tuple[int, float, float]]]] = [[[] for _ in range(f.n_regions)] for f in frames]
     bwd_in: list[list[list[tuple[int, float, float]]]] = [[[] for _ in range(f.n_regions)] for f in frames]
 
-    for t in range(T - 1):
-        fe, be, fi_b, bi_a = _compute_pair_graph(frames[t], frames[t + 1], W, H)
-        fwd_edges[t] = fe
-        bwd_edges[t + 1] = be
-        fwd_in[t + 1] = fi_b
-        bwd_in[t] = bi_a
+    if T > 1:
+        lib = _load_accel()
+        pbytes = int(lib.cf_flow_pyr_bytes(W, H))
+        pyr_prev = np.empty(pbytes, dtype=np.uint8)
+        pyr_cur = np.empty(pbytes, dtype=np.uint8)
+        lib.cf_build_flow_pyr(frames[0].edt_sq.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)), W, H, pyr_prev.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)))
+        for t in range(T - 1):
+            lib.cf_build_flow_pyr(frames[t + 1].edt_sq.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)), W, H, pyr_cur.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)))
+            fe, be, fi_b, bi_a = _compute_pair_graph(frames[t], frames[t + 1], W, H, pyr_prev, pyr_cur)
+            fwd_edges[t] = fe
+            bwd_edges[t + 1] = be
+            fwd_in[t + 1] = fi_b
+            bwd_in[t] = bi_a
+            pyr_prev, pyr_cur = pyr_cur, pyr_prev
 
     obj_relock_geom = _precompute_object_relock_geom(frames, W, H)
 
@@ -1258,12 +1336,20 @@ def analyze_shot_rgba(
     fwd_in: list[list[list[tuple[int, float, float]]]] = [[[] for _ in range(f.n_regions)] for f in frames]
     bwd_in: list[list[list[tuple[int, float, float]]]] = [[[] for _ in range(f.n_regions)] for f in frames]
 
-    for t in range(T - 1):
-        fe, be, fi_b, bi_a = _compute_pair_graph(frames[t], frames[t + 1], W, H)
-        fwd_edges[t] = fe
-        bwd_edges[t + 1] = be
-        fwd_in[t + 1] = fi_b
-        bwd_in[t] = bi_a
+    if T > 1:
+        lib = _load_accel()
+        pbytes = int(lib.cf_flow_pyr_bytes(W, H))
+        pyr_prev = np.empty(pbytes, dtype=np.uint8)
+        pyr_cur = np.empty(pbytes, dtype=np.uint8)
+        lib.cf_build_flow_pyr(frames[0].edt_sq.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)), W, H, pyr_prev.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)))
+        for t in range(T - 1):
+            lib.cf_build_flow_pyr(frames[t + 1].edt_sq.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)), W, H, pyr_cur.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)))
+            fe, be, fi_b, bi_a = _compute_pair_graph(frames[t], frames[t + 1], W, H, pyr_prev, pyr_cur)
+            fwd_edges[t] = fe
+            bwd_edges[t + 1] = be
+            fwd_in[t + 1] = fi_b
+            bwd_in[t] = bi_a
+            pyr_prev, pyr_cur = pyr_cur, pyr_prev
 
     obj_relock_geom = _precompute_object_relock_geom(frames, W, H)
     return ShotGraphCache(

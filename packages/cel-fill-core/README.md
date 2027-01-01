@@ -1,6 +1,6 @@
 # `cel-fill-core`
 
-Zero-dependency TypeScript + freestanding `28 KB` WebAssembly engine for deterministic 2D cel animation flat-color gap closing, cross-frame region propagation, and PNG/ZIP/OpenRaster/Spritesheet export.
+Zero-dependency TypeScript + freestanding `41.6 KiB` (`42,550 B`) WebAssembly SIMD128 engine for deterministic 2D cel animation flat-color gap closing, cross-frame region propagation, and layered PSD/PNG/ZIP/OpenRaster/Spritesheet export.
 
 - **Live Browser Studio:** https://lumonopolis.github.io/cel-fill/
 - **Repository:** https://github.com/Lumonopolis/cel-fill

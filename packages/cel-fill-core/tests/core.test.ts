@@ -382,3 +382,91 @@ test("anime kage-sen R/B/G extraction, cyan barrier sealing, and autoSeedKageReg
   const badHexSw = autoSeedKageRegions(cWasm.frames[0]!, { [rLit]: 1 }, [{ id: 1, name: "Bad", hex: "nothex" }]).swatches;
   assert.ok(!badHexSw.some((s) => s.hex.includes("NaN")));
 });
+
+test("WASM-SIMD128 binary <= 42 KiB, 1080p EDT/resident parity, and RangeError bounds guards", async () => {
+  const fs = await import("node:fs");
+  const wasmUrl = new URL("../src/cel_fill_accel.wasm", import.meta.url);
+  const wasmBytes = fs.readFileSync(wasmUrl);
+  assert.ok(
+    wasmBytes.byteLength <= 43008,
+    `cel_fill_accel.wasm (${wasmBytes.byteLength} B) exceeds 42 KiB (43,008 B) cap`
+  );
+
+  const backend = await initWasm(wasmBytes);
+  assert.equal(backend.name, "wasm");
+  assert.equal(typeof backend.analyzeShotResident, "function");
+
+  // Bounds guards on all direct WASM kernels
+  assert.throws(() => backend.extractInk(new Uint8Array(4), 16, 16), RangeError);
+  assert.equal(backend.extractInk(new Uint8Array(16), -4, 4).inkAlpha.length, 0);
+  assert.throws(() => backend.segmentFrame(new Uint8Array(4), new Uint8Array(4), 8, 8), RangeError);
+  assert.throws(() => backend.computeCoarseFlow(new Int32Array(4), new Int32Array(4), 8, 8, 0, 0), RangeError);
+  assert.throws(() => backend.computeCoarseFlow(new Int32Array(16), new Int32Array(16), -4, 4, 0, 0), RangeError);
+  assert.throws(() => backend.regionStatsAndRag(new Int32Array(4), 8, 8, 2), RangeError);
+  assert.throws(() => backend.regionStatsAndRag(new Int32Array(64), 8, 8, 5000), RangeError);
+  assert.throws(
+    () => backend.warpedOverlap(new Int32Array(4), new Int32Array(64), new Float32Array(4), new Float32Array(4), 8, 8, 2, 2),
+    RangeError
+  );
+  assert.throws(
+    () =>
+      backend.analyzeShotResident!(
+        [new Uint8Array(10)],
+        {
+          W: 8,
+          H: 8,
+          isRgba: false,
+          maxGapPx: 6,
+          inkThreshold: 96,
+          denoiseMode: 1,
+          sliverMaxArea: 24,
+          chromaThresh: 42,
+          kageMaskFlags: 7,
+        },
+        (t) => t,
+        () => [0, 0],
+        () => {}
+      ),
+    RangeError
+  );
+
+  // Full 1920x1080 single-frame EDT + segmentation WASM <-> Pure-TS bit-exact parity
+  const W = 1920;
+  const H = 1080;
+  const g1080 = new Uint8Array(W * H).fill(255);
+  drawRect(g1080, W, H, 120, 90, 940, 820, 8);
+  drawRect(g1080, W, H, 1080, 180, 1780, 950, 6);
+  const fWasm = analyzeFrame(g1080, W, H, { maxGapPx: 8, backend: "wasm" });
+  const fTs = analyzeFrame(g1080, W, H, { maxGapPx: 8, backend: "ts" });
+  assert.equal(fWasm.nRegions, fTs.nRegions);
+  assert.deepEqual(fWasm.edtSq, fTs.edtSq);
+  assert.deepEqual(fWasm.regionMap, fTs.regionMap);
+
+  // Resident shot path with barrier mask matches Pure-TS across grayscale and RGBA
+  const W2 = 128;
+  const H2 = 96;
+  const gFrames = [new Uint8Array(W2 * H2).fill(255), new Uint8Array(W2 * H2).fill(255)];
+  drawRect(gFrames[0]!, W2, H2, 20, 18, 90, 76, 16);
+  drawRect(gFrames[1]!, W2, H2, 26, 18, 96, 76, 0);
+  const bm = rasterizeBarrierStrokes([{ points: [[44, 18], [66, 18]] }], W2, H2);
+  const cW = analyzeShot(gFrames, W2, H2, { maxGapPx: 6, barrierMasks: [bm, null], backend: "wasm" });
+  const cT = analyzeShot(gFrames, W2, H2, { maxGapPx: 6, barrierMasks: [bm, null], backend: "ts" });
+  for (let t = 0; t < 2; t++) {
+    assert.deepEqual(cW.frames[t]!.regionMap, cT.frames[t]!.regionMap);
+    assert.deepEqual(cW.frames[t]!.edtSq, cT.frames[t]!.edtSq);
+    assert.deepEqual(cW.frames[t]!.openAreas, cT.frames[t]!.openAreas);
+  }
+  const rgbaFrames = gFrames.map((g) => {
+    const out = new Uint8Array(W2 * H2 * 4);
+    for (let i = 0; i < W2 * H2; i++) {
+      out[i * 4] = g[i]!; out[i * 4 + 1] = g[i]!; out[i * 4 + 2] = g[i]!; out[i * 4 + 3] = 255;
+    }
+    return out;
+  });
+  const rW = analyzeShotRgba(rgbaFrames, W2, H2, { maxGapPx: 6, barrierMasks: [bm, null], backend: "wasm" });
+  const rT = analyzeShotRgba(rgbaFrames, W2, H2, { maxGapPx: 6, barrierMasks: [bm, null], backend: "ts" });
+  for (let t = 0; t < 2; t++) {
+    assert.deepEqual(rW.frames[t]!.regionMap, rT.frames[t]!.regionMap);
+    assert.deepEqual(rW.frames[t]!.edtSq, rT.frames[t]!.edtSq);
+  }
+});
