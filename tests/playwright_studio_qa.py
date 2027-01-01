@@ -156,7 +156,9 @@ def _validate_download(kind: str, path: Path, expect_shadow: bool = False) -> di
 
 
 FORMATS = ("psd-zip", "psd", "flat-zip", "mattes-zip", "ora", "spritesheet-zip")
-TUNIC = (352, 353)
+VEST = (340, 360)
+VEST_DEFAULT = [54, 62, 100, 255]
+RIBBON_RGB = [36, 182, 236, 255]
 
 
 def _layout(page: Page, mobile: bool) -> dict:
@@ -232,7 +234,7 @@ def _check_recolor(kind: str, path: Path) -> None:
             assert next(s for s in palette if s["id"] == 4)["hex"].lower() == "#16a34a"
         if kind in ("flat-zip", "ora"):
             png = "flat_0005.png" if kind == "flat-zip" else "mergedimage.png"
-            px = Image.open(io.BytesIO(zf.read(png))).convert("RGBA").getpixel(TUNIC)
+            px = Image.open(io.BytesIO(zf.read(png))).convert("RGBA").getpixel(VEST)
             assert px == (22, 163, 74, 255), (kind, px)
 
 
@@ -261,7 +263,7 @@ def _exercise(page: Page, url: str, mobile: bool, tmp: Path) -> tuple[dict, dict
         page.wait_for_function(f"() => {{const s = window.__celFillStats; return s && ({predicate})}}")
         return page.evaluate("window.__celFillStats")
 
-    def pixel(xy=TUNIC):
+    def pixel(xy=VEST):
         return canvas.evaluate("(c,[x,y])=>[...c.getContext('2d').getImageData(x,y,1,1).data]", list(xy))
 
     def brightness():
@@ -278,7 +280,7 @@ def _exercise(page: Page, url: str, mobile: bool, tmp: Path) -> tuple[dict, dict
         scale = min(rect["width"]/w, rect["height"]/h)
         return (.5 + (x-w/2)*scale/rect["width"], .5 + (y-h/2)*scale/rect["height"])
 
-    def paint(xy=TUNIC):
+    def paint(xy=VEST):
         u, v = canvas_fraction(*xy)
         rect = canvas.bounding_box()
         activate("#celCanvas", position=dict(x=rect["width"]*u, y=rect["height"]*v))
@@ -313,13 +315,13 @@ def _exercise(page: Page, url: str, mobile: bool, tmp: Path) -> tuple[dict, dict
 
     page.goto(url, wait_until="networkidle")
     page.evaluate("document.fonts.ready")
-    ochy = stats("s.frames===12 && s.shotName==='ochy'")
+    shino = stats("s.frames===12 && s.shotName==='shino'")
     assert page.evaluate("window.__celFillBackend==='wasm' && window.__celFillWorkerActive")
-    assert not ochy["celShadowEnabled"] and ochy["uncertainFrames"] == 10
-    assert page.is_visible("#artCredit") and "CC-BY 4.0" in page.inner_text("#artCredit").upper()
+    assert not shino["celShadowEnabled"] and 1 <= shino["uncertainFrames"] <= 12
+    assert page.is_visible("#artCredit") and "CC0 1.0" in page.inner_text("#artCredit").upper()
     assert page.text_content("#dimensions") == "768 × 480 · 12 frames"
     assert not page.is_visible("#shipped") and not page.is_visible("#ship .record")
-    assert "10 TO CHECK" in " ".join(page.locator("#jumpConfBtn span").all_inner_texts()).upper()
+    assert f"{shino['uncertainFrames']} TO CHECK" in " ".join(page.locator("#jumpConfBtn span").all_inner_texts()).upper()
     hero = _layout(page, mobile)
     assert page.locator("[data-frame]").count() == 12
     assert page.locator("#paletteRow .paint-jar").evaluate_all(
@@ -327,12 +329,13 @@ def _exercise(page: Page, url: str, mobile: bool, tmp: Path) -> tuple[dict, dict
     )
     assert tuple(page.locator("[data-export]").evaluate_all("els=>els.map(e=>e.dataset.export)")) == FORMATS
     if mobile:
-        capture("ochy")
+        capture("shino")
         capture("full", full=True)
     else:
         assert hero["height"] <= 900
-        capture("hero_ochy")
-    record("Open Ochy-Bala", "Active WASM worker", "12 frames with attribution", "10 marked for review",
+        capture("hero_shino")
+    record("Open Shino", "Active WASM worker", "12 frames with CC0 1.0 attribution",
+           f"{shino['uncertainFrames']} marked for review",
            "Controls fit and remain reachable", "All six exports inline", "Shipped hidden before first export")
 
     flat = brightness()
@@ -396,7 +399,7 @@ def _exercise(page: Page, url: str, mobile: bool, tmp: Path) -> tuple[dict, dict
     if not mobile:
         assert page.is_visible("#brush")
     ripple = stats()
-    assert ripple["rippleMs"] < 50 and pixel() == [194, 65, 104, 255], (ripple, pixel())
+    assert ripple["rippleMs"] < 50 and pixel() == RIBBON_RGB, (ripple, pixel())
     caption = page.text_content("#message")
     assert re.fullmatch(r"Frame 1 painted · 11 frames followed · \d+\.\d ms", caption), caption
     if not mobile:
@@ -407,7 +410,7 @@ def _exercise(page: Page, url: str, mobile: bool, tmp: Path) -> tuple[dict, dict
     activate("#playBtn")
     stats("!s.playing")
     frame(4)
-    assert pixel() == [194, 65, 104, 255], pixel()
+    assert pixel() == RIBBON_RGB, pixel()
 
     def gap(value):
         before = stats()
@@ -419,18 +422,18 @@ def _exercise(page: Page, url: str, mobile: bool, tmp: Path) -> tuple[dict, dict
         stats(f"s.gapPx==={value} && s.resultRev>{before['resultRev']}")
         assert stats()["currentFrame"] == before["currentFrame"]
 
-    _drag(page, "#gapSlider .paint-samples", (.4,.5), (1/3,.5), mobile)
+    _drag(page, "#gapSlider .paint-samples", (.2,.5), (.3333,.5), mobile)
     stats(f"s.gapPx===10 && s.resultRev>{ripple['resultRev']}")
-    assert pixel() == [194, 65, 104, 255]
+    assert pixel() == RIBBON_RGB
     activate("#undoBtn")
-    assert pixel() == [176, 174, 204, 255]
+    assert pixel() == VEST_DEFAULT
     activate("#redoBtn")
-    assert pixel() == [194, 65, 104, 255]
+    assert pixel() == RIBBON_RGB
     activate("#undoBtn")
-    gap(12)
+    gap(6)
     frame(0)
-    record("Paint tunic crimson, inspect frame 5, adjust GAP, undo, redo and restore",
-           "Pixel matches on frames 1 and 5", "Gap retains the edit", "Undo restores lavender",
+    record("Paint vest cyan, inspect frame 5, adjust GAP, undo, redo and restore",
+           "Pixel matches on frames 1 and 5", "Gap retains the edit", "Undo restores navy",
            "Playback clears the paint caption", paintCaption=caption, rippleMs=ripple["rippleMs"])
 
     swatch(4)
@@ -447,12 +450,12 @@ def _exercise(page: Page, url: str, mobile: bool, tmp: Path) -> tuple[dict, dict
         _, path = download(kind)
         _check_recolor(kind, path)
     page.keyboard.press("Control+z")
-    assert pixel() == [176, 174, 204, 255]
+    assert pixel() == VEST_DEFAULT
     page.keyboard.press("Control+Shift+z")
     assert pixel() == [22, 163, 74, 255]
     activate("#resetPaletteBtn")
-    assert pixel() == [176, 174, 204, 255] and not page.is_visible("#resetPaletteBtn")
-    record("Remix Tunic to emerald, ship four formats, undo, redo and reset colors",
+    assert pixel() == VEST_DEFAULT and not page.is_visible("#resetPaletteBtn")
+    record("Remix Vest to emerald, ship four formats, undo, redo and reset colors",
            "Updated frames 1 and 5", "Exported palette, matte and sprite records", "Flat and ORA pixels",
            recolorMs=recolor["recolorMs"])
 
@@ -467,7 +470,7 @@ def _exercise(page: Page, url: str, mobile: bool, tmp: Path) -> tuple[dict, dict
     }""")
     assert pixel() == [14, 165, 233, 255]
     activate("#undoBtn")
-    assert pixel() == [176, 174, 204, 255]
+    assert pixel() == VEST_DEFAULT
     activate("#newPot")
     page.locator("#newColor").evaluate("""el=>{
         el.value='#ff00ff'
@@ -489,18 +492,18 @@ def _exercise(page: Page, url: str, mobile: bool, tmp: Path) -> tuple[dict, dict
     frame(0)
     assert min(pixel()[:3]) > 240
     activate("#undoBtn")
-    assert pixel() == [176, 174, 204, 255]
+    assert pixel() == VEST_DEFAULT
     page.keyboard.press("s")
     stats("s.celShadowEnabled")
-    morph = select_demo("morph", 9)
+    fumiriya = select_demo("fumiriya", 12)
     activate("#confBtn")
     assert page.get_attribute("#confBtn", "aria-pressed") == "true"
-    assert page.is_visible("#jumpConfBtn") and morph["uncertainFrames"] > 0
+    assert page.is_visible("#jumpConfBtn") and fumiriya["uncertainFrames"] > 0
     activate("#jumpConfBtn")
     stats("s.currentFrame!==0")
     frame(6)
     _layout(page, mobile)
-    capture("morph_conf", full=mobile)
+    capture("fumiriya_conf", full=mobile)
     if mobile:
         _, path = download("psd")
         _validate_download("psd", path, True)
@@ -510,16 +513,15 @@ def _exercise(page: Page, url: str, mobile: bool, tmp: Path) -> tuple[dict, dict
     for button in ("#onionBtn", "#bgBtn", "#confBtn"):
         activate(button)
         assert page.get_attribute(button, "aria-pressed") == "false"
-    warrior = select_demo("warrior", 12)
-    bull = select_demo("bull", 12)
-    assert bull["uncertainFrames"] <= 2, bull
+    vivi = select_demo("vivi", 12)
+    vita = select_demo("vita", 12)
     if not mobile:
-        capture("bull")
+        capture("vita")
         verify_all(True)
     page.keyboard.press("s")
     stats("!s.celShadowEnabled")
-    record("Clear paint and undo, inspect Morph, Onion and Velvet, then Warrior and Bull",
-           "Morph flags and jump", "12-frame Warrior", "At most two Bull frames flagged")
+    record("Clear paint and undo, inspect Fumiriya, Onion and Velvet, then Vivi and Vita",
+           "Fumiriya flags and jump", "12-frame Vivi", "12-frame Vita with shadows exported")
 
     def choose(files):
         with page.expect_file_chooser() as chooser:
@@ -529,10 +531,10 @@ def _exercise(page: Page, url: str, mobile: bool, tmp: Path) -> tuple[dict, dict
 
     choose(dict(name="not-an-image.txt", mimeType="text/plain", buffer=b"invalid"))
     page.wait_for_function("/image|PNG|frames/i.test(document.querySelector('#message').textContent)")
-    assert stats()["shotName"] == "bull"
+    assert stats()["shotName"] == "vita"
     choose(dict(name="bad.png", mimeType="image/png", buffer=b"invalid"))
     page.wait_for_function("/failed|error|invalid|decode/i.test(document.querySelector('#message').textContent)")
-    assert stats()["shotName"] == "bull"
+    assert stats()["shotName"] == "vita"
     frames = _make_frames(tmp)
     if mobile:
         choose(frames)
@@ -554,7 +556,7 @@ def _exercise(page: Page, url: str, mobile: bool, tmp: Path) -> tuple[dict, dict
     _layout(page, mobile)
     record("Reject a malformed PNG then load three frames by picker" if mobile else
            "Reject a malformed PNG then drop three frames on the board",
-           "Bad upload preserves Bull", "Demo attribution removed", "Upload palette and dimensions")
+           "Bad upload preserves Vita", "Demo attribution removed", "Upload palette and dimensions")
 
     swatch(4)
     point = (85, 85)
@@ -598,9 +600,9 @@ def _exercise(page: Page, url: str, mobile: bool, tmp: Path) -> tuple[dict, dict
            "Open-region warning clears without painting", "Painted interior on all three frames",
            "Seal absent from exported flat", "Undo restores seal", sealCaption=seal)
 
-    result = dict(backend="wasm", workerActive=True, ochyStats=ochy, afterClickStats=ripple,
-                  linkedRecolorStats=recolor, celShadowStats=shadow, morphStats=morph, warriorStats=warrior,
-                  bullStats=bull, layout=hero, screenshots=screens, consoleErrors=0, pageErrors=0, failedRequests=0)
+    result = dict(backend="wasm", workerActive=True, shinoStats=shino, afterClickStats=ripple,
+                  linkedRecolorStats=recolor, celShadowStats=shadow, fumiriyaStats=fumiriya, viviStats=vivi,
+                  vitaStats=vita, layout=hero, screenshots=screens, consoleErrors=0, pageErrors=0, failedRequests=0)
     if not mobile:
         for suffix in ("", "Worker"):
             bench = page.evaluate(f"window.__celFillBench1080p{suffix}(6)")

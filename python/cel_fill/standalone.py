@@ -144,13 +144,14 @@ def _try_load_c_accel() -> ctypes.CDLL | None:
     with _C_LOCK:
         if _C_TRIED:
             return _C_LIB
-        _C_TRIED = True
         here = Path(__file__).resolve().parent
         src = here / "_accel.c"
         if not src.is_file():
+            _C_TRIED = True
             return None
         compiler = _pick_c_compiler()
         if not compiler:
+            _C_TRIED = True
             return None
         tmp_so: Path | None = None
         try:
@@ -179,6 +180,7 @@ def _try_load_c_accel() -> ctypes.CDLL | None:
             i32p = ctypes.POINTER(ctypes.c_int32)
             f32p = ctypes.POINTER(ctypes.c_float)
             f64p = ctypes.POINTER(ctypes.c_double)
+            vp = ctypes.c_void_p
 
             lib.cf_edt_sq.argtypes = [u8p, i32p, ctypes.c_int, ctypes.c_int]
             lib.cf_extract_ink.argtypes = [u8p, u8p, u8p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
@@ -193,9 +195,19 @@ def _try_load_c_accel() -> ctypes.CDLL | None:
             lib.cf_compute_coarse_flow.argtypes = [
                 i32p, i32p, f32p, f32p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
             ]
+            lib.cf_flow_pyr_bytes.argtypes = [ctypes.c_int, ctypes.c_int]
+            lib.cf_flow_pyr_bytes.restype = ctypes.c_int
+            lib.cf_build_flow_pyr.argtypes = [i32p, ctypes.c_int, ctypes.c_int, u8p]
+            lib.cf_compute_coarse_flow_pyr.argtypes = [
+                u8p, u8p, f32p, f32p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ]
             lib.cf_region_stats_and_rag.argtypes = [
                 i32p, ctypes.c_int, ctypes.c_int, ctypes.c_int, i32p, f64p, f64p, i32p, i32p, i32p,
             ]
+            lib.cf_open_areas.argtypes = [
+                i32p, u8p, i32p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, i32p,
+            ]
+            lib.cf_hungarian_f64.argtypes = [f64p, ctypes.c_int, ctypes.c_int, i32p]
             lib.cf_warped_overlap.argtypes = [
                 i32p, i32p, f32p, f32p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, i32p,
             ]
@@ -204,6 +216,55 @@ def _try_load_c_accel() -> ctypes.CDLL | None:
                 ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float,
                 u8p,
             ]
+            # Host-only C99 helpers (#ifndef __wasm__)
+            lib.cf_bgra_to_rgba.argtypes = [vp, u8p, ctypes.c_int]
+            lib.cf_rgba_to_gray_over_white.argtypes = [vp, u8p, ctypes.c_int]
+            lib.cf_bgra_to_barrier_mask.argtypes = [vp, u8p, ctypes.c_int, ctypes.c_int]
+            lib.cf_render_labels_from_regions.argtypes = [i32p, i32p, ctypes.c_int, ctypes.c_int, i32p]
+            lib.cf_render_flat_bgra_from_regions.argtypes = [
+                i32p, i32p, ctypes.c_int, u8p, ctypes.c_int, ctypes.c_int, u8p,
+            ]
+            lib.cf_render_flat_bgra.argtypes = [i32p, u8p, ctypes.c_int, ctypes.c_int, u8p]
+            lib.cf_render_clean_ink_bgra.argtypes = [vp, ctypes.c_int, u8p]
+            lib.cf_render_shadow_bgra.argtypes = [
+                vp, ctypes.c_int, ctypes.c_uint8, ctypes.c_uint8, ctypes.c_uint8, u8p,
+            ]
+            lib.cf_overlap_row_col_sums.argtypes = [i32p, ctypes.c_int, ctypes.c_int, i32p, i32p]
+            lib.cf_kage_borders.argtypes = [
+                i32p, u8p, ctypes.c_int, ctypes.c_int, ctypes.c_int, i32p, i32p, i32p, ctypes.c_int,
+            ]
+            lib.cf_kage_borders.restype = ctypes.c_int
+            lib.cf_extract_seeds_bgra.argtypes = [
+                i32p, i32p, vp, i32p, ctypes.c_int, ctypes.c_int, i32p, i32p, i32p, ctypes.c_int,
+            ]
+            lib.cf_extract_seeds_bgra.restype = ctypes.c_int
+            lib.cf_relock_object_pair.argtypes = [
+                ctypes.c_int, ctypes.c_int,
+                f64p, f64p, f64p, f64p, f64p, i32p, i32p, i32p, i32p, f64p,
+                f64p, f64p, f64p, f64p, f64p, i32p, i32p, i32p, i32p, i32p, f64p,
+                ctypes.c_int, i32p,
+            ]
+            lib.cf_relock_object_pair.restype = ctypes.c_double
+            lib.cf_raster_polyline_rgba.argtypes = [
+                u8p, ctypes.c_int, ctypes.c_int, f64p, f64p, ctypes.c_int,
+                ctypes.c_uint8, ctypes.c_uint8, ctypes.c_uint8, ctypes.c_uint8, ctypes.c_int,
+            ]
+            lib.cf_raster_compound_polys_rgba.argtypes = [
+                u8p, ctypes.c_int, ctypes.c_int, f64p, i32p, ctypes.c_int,
+                ctypes.c_uint8, ctypes.c_uint8, ctypes.c_uint8, ctypes.c_uint8, ctypes.c_int,
+            ]
+            lib.cf_trace_region_loops_bbox.argtypes = [
+                i32p, u8p, u8p, ctypes.c_int, ctypes.c_int, ctypes.c_int32,
+                ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                i32p, ctypes.c_int, i32p, ctypes.c_int, i32p,
+            ]
+            lib.cf_trace_region_loops_bbox.restype = ctypes.c_int
+            lib.cf_trace_mask_loops_bbox.argtypes = [
+                u8p, ctypes.c_int, ctypes.c_int, i32p, ctypes.c_int, i32p, ctypes.c_int, i32p,
+            ]
+            lib.cf_trace_mask_loops_bbox.restype = ctypes.c_int
+            lib.cf_loop_has_self_intersection.argtypes = [f64p, ctypes.c_int]
+            lib.cf_loop_has_self_intersection.restype = ctypes.c_int
             _C_LIB = lib
         except Exception:
             if tmp_so is not None:
@@ -212,11 +273,19 @@ def _try_load_c_accel() -> ctypes.CDLL | None:
                 except OSError:
                     pass
             _C_LIB = None
+        finally:
+            _C_TRIED = True
         return _C_LIB
 
 
 def _u8_ptr(buf: bytearray) -> ctypes.POINTER(ctypes.c_uint8):
     return (ctypes.c_uint8 * len(buf)).from_buffer(buf)
+
+
+def _ro_ptr(buf: bytes | bytearray) -> ctypes.c_void_p:
+    if isinstance(buf, bytearray):
+        return ctypes.cast((ctypes.c_uint8 * len(buf)).from_buffer(buf), ctypes.c_void_p)
+    return ctypes.cast(ctypes.c_char_p(buf), ctypes.c_void_p)
 
 
 def _i32_ptr(buf: array) -> ctypes.POINTER(ctypes.c_int32):
@@ -1782,9 +1851,15 @@ class PropagationResult:
     frames: list[FrameAnalysis] = field(repr=False, default_factory=list)
     locked: list[list[bool]] = field(repr=False, default_factory=list)
 
-    def render_frame(self, t: int) -> array:
+    def render_frame(self, t: int, backend: str = "auto") -> array:
         rm = self.frames[t].region_map
         rl = self.region_labels[t]
+        lib = None if backend == "python" else _try_load_c_accel()
+        if lib is not None and len(rm) > 0:
+            rl_arr = array("i", rl)
+            out = array("i", [0]) * len(rm)
+            lib.cf_render_labels_from_regions(_i32_ptr(rm), _i32_ptr(rl_arr), len(rl_arr), len(rm), _i32_ptr(out))
+            return out
         return array("i", (rl[r] for r in rm))
 
     def flagged_regions(self, threshold: float = 0.65, min_open_area: int | None = None) -> dict[int, list[int]]:
@@ -1824,11 +1899,19 @@ class PropagationResult:
         return out
 
 
-def _hungarian(cost: list[list[float]]) -> list[int]:
+def _hungarian(cost: list[list[float]], backend: str = "auto") -> list[int]:
     n = len(cost)
     if n == 0:
         return []
     m = len(cost[0])
+    lib = None if backend == "python" else _try_load_c_accel()
+    if lib is not None and m > 0:
+        flat = array("d")
+        for row in cost:
+            flat.extend(row)
+        out = array("i", [-1]) * n
+        lib.cf_hungarian_f64(_f64_ptr(flat), n, m, _i32_ptr(out))
+        return list(out)
     transposed = False
     if n > m:
         cost = [[cost[i][j] for i in range(n)] for j in range(m)]
@@ -1954,7 +2037,30 @@ def _fg_connected_objects(n_regions: int, adj_lists: list[list[int]]) -> tuple[l
     return comp, cid
 
 
-def _compute_kage_borders(region_map: array, kage_map: bytearray, W: int, H: int) -> dict[tuple[int, int], int]:
+def _compute_kage_borders(
+    region_map: array, kage_map: bytearray, W: int, H: int, n_regions: int = 0, backend: str = "auto"
+) -> dict[tuple[int, int], int]:
+    lib = None if backend == "python" else _try_load_c_accel()
+    if lib is not None and n_regions > 1:
+        cap = max(256, n_regions * 8)
+        while True:
+            oa = array("i", [0]) * cap
+            ob = array("i", [0]) * cap
+            oc = array("i", [0]) * cap
+            cnt = int(lib.cf_kage_borders(
+                _i32_ptr(region_map), _u8_ptr(kage_map), W, H, n_regions,
+                _i32_ptr(oa), _i32_ptr(ob), _i32_ptr(oc), cap,
+            ))
+            if cnt == -2147483648:
+                break
+            if cnt >= 0:
+                out: dict[tuple[int, int], int] = {}
+                for k in range(cnt):
+                    a, b, ch = oa[k], ob[k], oc[k]
+                    out[(a, b)] = ch
+                    out[(b, a)] = ch
+                return out
+            cap = -cnt
     # [totalContacts, ch1Votes, ch2Votes, ch3Votes, kageContacts]
     stats: dict[tuple[int, int], list[int]] = {}
     for y in range(H):
@@ -2013,15 +2119,25 @@ def _compute_kage_borders(region_map: array, kage_map: bytearray, W: int, H: int
     return out
 
 
-def bgra_to_rgba(bgra_bytes: bytes | bytearray) -> bytearray:
+def bgra_to_rgba(bgra_bytes: bytes | bytearray, backend: str = "auto") -> bytearray:
+    n_bytes = len(bgra_bytes)
+    lib = None if backend == "python" else _try_load_c_accel()
+    if lib is not None and n_bytes >= 4 and (n_bytes & 3) == 0:
+        out = bytearray(n_bytes)
+        lib.cf_bgra_to_rgba(_ro_ptr(bgra_bytes), _u8_ptr(out), n_bytes >> 2)
+        return out
     out = bytearray(bgra_bytes)
     out[0::4], out[2::4] = bgra_bytes[2::4], bgra_bytes[0::4]
     return out
 
 
-def rgba_to_gray_over_white(rgba: bytes | bytearray, W: int, H: int) -> bytearray:
+def rgba_to_gray_over_white(rgba: bytes | bytearray, W: int, H: int, backend: str = "auto") -> bytearray:
     N = W * H
     out = bytearray(N)
+    lib = None if backend == "python" else _try_load_c_accel()
+    if lib is not None and N > 0 and len(rgba) >= N * 4:
+        lib.cf_rgba_to_gray_over_white(_ro_ptr(rgba), _u8_ptr(out), N)
+        return out
     for i in range(N):
         off = i * 4
         a = rgba[off + 3]
@@ -2033,9 +2149,15 @@ def rgba_to_gray_over_white(rgba: bytes | bytearray, W: int, H: int) -> bytearra
     return out
 
 
-def bgra_to_barrier_mask(bgra_bytes: bytes | bytearray, W: int, H: int, alpha_thresh: int = 32) -> bytearray:
+def bgra_to_barrier_mask(
+    bgra_bytes: bytes | bytearray, W: int, H: int, alpha_thresh: int = 32, backend: str = "auto"
+) -> bytearray:
     N = W * H
     mask = bytearray(N)
+    lib = None if backend == "python" else _try_load_c_accel()
+    if lib is not None and N > 0 and len(bgra_bytes) >= N * 4:
+        lib.cf_bgra_to_barrier_mask(_ro_ptr(bgra_bytes), _u8_ptr(mask), N, int(alpha_thresh))
+        return mask
     for i in range(N):
         if bgra_bytes[i * 4 + 3] >= alpha_thresh:
             mask[i] = 1
@@ -2132,13 +2254,19 @@ def _finish_frame(
             r, a, cx, cy, (x0, y0, x1, y1), p, comp, aspect,
             rel_x, rel_y, rel_area, log_area, c, depth[r], idom[r], nb_dicts[r],
         ))
-    kage_borders = _compute_kage_borders(region_map, kage_map, W, H) if kage_map is not None else {}
-    open_areas = [0] * n_regions
-    for i in range(W * H):
-        if display_ink[i] < ink_threshold:
-            r = region_map[i]
-            if 0 <= r < n_regions:
-                open_areas[r] += 1
+    kage_borders = _compute_kage_borders(region_map, kage_map, W, H, n_regions, backend) if kage_map is not None else {}
+    lib = None if backend == "python" else _try_load_c_accel()
+    if lib is not None and n_regions > 0:
+        oa_arr = array("i", [0]) * n_regions
+        lib.cf_open_areas(_i32_ptr(region_map), _u8_ptr(display_ink), _i32_ptr(area), W, H, n_regions, int(ink_threshold), _i32_ptr(oa_arr))
+        open_areas = list(oa_arr)
+    else:
+        open_areas = [0] * n_regions
+        for i in range(W * H):
+            if display_ink[i] < ink_threshold:
+                r = region_map[i]
+                if 0 <= r < n_regions:
+                    open_areas[r] += 1
     return FrameAnalysis(
         W, H, n_regions, region_map, display_ink, edt_sq,
         (fg_x0, fg_y0, fg_x1, fg_y1), fg_area, max(1, major_objs), objects, regions,
@@ -2169,7 +2297,7 @@ def analyze_frame_rgba(
     if barrier_mask is not None and len(barrier_mask) != width * height:
         raise ValueError(f"Expected {width * height} barrier_mask bytes, got {len(barrier_mask)}")
     if not absorb_kage_sen:
-        gray = rgba_to_gray_over_white(buf, width, height)
+        gray = rgba_to_gray_over_white(buf, width, height, backend=backend)
         ia, ii = _dispatch_extract_ink(gray, width, height, ink_threshold, denoise_mode, backend)
         return _finish_frame(ii, ia, ia, width, height, max_gap_px, sliver_max_area, barrier_mask, None, backend, ink_threshold)
     mi, wa, iw, kt = _dispatch_extract_kage_sen(buf, width, height, ink_threshold, chroma_thresh, kage_mask_flags, backend)
@@ -2221,8 +2349,16 @@ def _build_pair_transitions(
         if best_s > 0 and best_iou >= 0.45 and fb.regions[best_s].area >= 0.78 * fa.regions[r].area:
             intact_main[r] = best_s
 
-    row_sums = [max(1, sum(ov_flat[r * nb + s] for s in range(nb))) for r in range(na)]
-    col_sums = [max(1, sum(ov_flat[r * nb + s] for r in range(na))) for s in range(nb)]
+    lib_t = None if backend == "python" else _try_load_c_accel()
+    if lib_t is not None and na > 0 and nb > 0:
+        rs_arr = array("i", [1]) * na
+        cs_arr = array("i", [1]) * nb
+        lib_t.cf_overlap_row_col_sums(_i32_ptr(ov_flat), na, nb, _i32_ptr(rs_arr), _i32_ptr(cs_arr))
+        row_sums = list(rs_arr)
+        col_sums = list(cs_arr)
+    else:
+        row_sums = [max(1, sum(ov_flat[r * nb + s] for s in range(nb))) for r in range(na)]
+        col_sums = [max(1, sum(ov_flat[r * nb + s] for r in range(na))) for s in range(nb)]
     diag = math.hypot(fa.width, fa.height)
     edges_out: list[list[TransitionEdge]] = [[] for _ in range(na)]
 
@@ -2309,7 +2445,7 @@ def _build_pair_transitions(
     return edges_out
 
 
-def _precompute_relock(frames: list[FrameAnalysis], width: int, height: int):
+def _precompute_relock(frames: list[FrameAnalysis], width: int, height: int, backend: str = "auto"):
     T = len(frames)
     diag = math.hypot(width, height)
     fr0 = frames[0]
@@ -2318,6 +2454,7 @@ def _precompute_relock(frames: list[FrameAnalysis], width: int, height: int):
     out: list[list[tuple[int, int, dict[int, int], float, float]]] = [[] for _ in range(T)]
     if not kf0_multi:
         return out
+    lib = None if backend == "python" else _try_load_c_accel()
     obj0_vel = {o.comp_id: (0.0, 0.0) for o in kf0_objs}
     obj0_last = {o.comp_id: (0, o.cx, o.cy) for o in kf0_objs}
     for t in range(1, min(6, T)):
@@ -2343,6 +2480,34 @@ def _precompute_relock(frames: list[FrameAnalysis], width: int, height: int):
                     obj0_vel[o0.comp_id] = (0.5 * vx + 0.5 * pvx, 0.5 * vy + 0.5 * pvy)
                 obj0_last[o0.comp_id] = (t, best_ot.cx, best_ot.cy)
 
+    # Pre-pack Frame 0 object feature arrays once for C99 relock acceleration
+    z_packed: list[tuple] = []
+    if lib is not None:
+        max_r0_id = fr0.n_regions - 1
+        for _o0_idx, o0 in kf0_multi:
+            r0s = list(o0.region_ids)
+            n0 = len(r0s)
+            z_rx = array("d", (fr0.regions[r].rel_x for r in r0s))
+            z_ry = array("d", (fr0.regions[r].rel_y for r in r0s))
+            z_lra = array("d", (math.log(max(1e-5, fr0.regions[r].rel_area)) for r in r0s))
+            z_comp = array("d", (fr0.regions[r].compactness for r in r0s))
+            z_asp = array("d", (fr0.regions[r].aspect for r in r0s))
+            z_dep = array("i", (fr0.regions[r].depth for r in r0s))
+            z_pid = array("i", (0 if fr0.regions[r].parent_id <= 0 else fr0.regions[r].parent_id for r in r0s))
+            z_rids = array("i", r0s)
+            z_nb_off = array("i", [0])
+            z_nb_id = array("i")
+            z_nb_frac = array("d")
+            for r in r0s:
+                for nb, fv in fr0.regions[r].neighbors.items():
+                    z_nb_id.append(nb)
+                    z_nb_frac.append(fv)
+                z_nb_off.append(len(z_nb_id))
+            if len(z_nb_id) == 0:
+                z_nb_id.append(0)
+                z_nb_frac.append(0.0)
+            z_packed.append((n0, z_rx, z_ry, z_lra, z_comp, z_asp, z_dep, z_pid, z_rids, z_nb_off, z_nb_id, z_nb_frac, max_r0_id))
+
     for t in range(1, T):
         ft = frames[t]
         cand_objs = [(idx, o) for idx, o in enumerate(ft.objects) if o.area >= 0.04 * ft.fg_area and len(o.region_ids) >= 3]
@@ -2350,6 +2515,7 @@ def _precompute_relock(frames: list[FrameAnalysis], width: int, height: int):
             continue
         obj_cost = [[0.0] * len(kf0_multi) for _ in range(len(cand_objs))]
         obj_maps: dict[tuple[int, int], tuple[dict[int, int], float]] = {}
+        t_packed: list[tuple | None] = [None] * len(cand_objs)
         for i, (_oi_idx, ot) in enumerate(cand_objs):
             for j, (_o0_idx, o0) in enumerate(kf0_multi):
                 cnt_ratio = float(len(ot.region_ids)) / max(1.0, float(len(o0.region_ids)))
@@ -2360,55 +2526,99 @@ def _precompute_relock(frames: list[FrameAnalysis], width: int, height: int):
                 vx0, vy0 = obj0_vel[o0.comp_id]
                 d_ball = math.hypot(ot.cx - (o0.cx + vx0 * t), ot.cy - (o0.cy + vy0 * t)) / diag
                 r0s, rts = list(o0.region_ids), list(ot.region_ids)
-                cost = [[0.0] * len(r0s) for _ in range(len(rts))]
-                for ri_i, rt in enumerate(rts):
-                    a = ft.regions[rt]
-                    log_ra = math.log(max(1e-5, a.rel_area))
-                    for rj_j, r0 in enumerate(r0s):
-                        b = fr0.regions[r0]
-                        log_rb = math.log(max(1e-5, b.rel_area))
-                        d_dep = 0.0 if a.depth == b.depth else (0.55 if abs(a.depth - b.depth) == 1 else 1.6)
-                        cost[ri_i][rj_j] = (
-                            2.6 * math.hypot(a.rel_x - b.rel_x, a.rel_y - b.rel_y)
-                            + 0.70 * abs(log_ra - log_rb)
-                            + 0.90 * abs(a.compactness - b.compactness)
-                            + 0.35 * abs(a.aspect - b.aspect) + d_dep
-                        )
-                assign = _hungarian(cost)
-                init_r0 = {rts[ri_i]: r0s[rj_j] for ri_i, rj_j in enumerate(assign) if rj_j >= 0 and cost[ri_i][rj_j] < 1.35}
-                cost2 = [[0.0] * len(r0s) for _ in range(len(rts))]
-                for ri_i, rt in enumerate(rts):
-                    a = ft.regions[rt]
-                    nb_mapped: dict[int, float] = {}
-                    for nb, frac in a.neighbors.items():
-                        m0 = 0 if nb == 0 else init_r0.get(nb, -1)
-                        if m0 >= 0:
-                            nb_mapped[m0] = nb_mapped.get(m0, 0.0) + frac
-                    p_m0 = 0 if a.parent_id <= 0 else init_r0.get(a.parent_id, -1)
-                    for rj_j, r0 in enumerate(r0s):
-                        b = fr0.regions[r0]
-                        p0 = 0 if b.parent_id <= 0 else b.parent_id
-                        parent_pen = 0.0 if (p_m0 < 0 or p_m0 == p0) else 0.70
-                        inter = sum(min(fv, b.neighbors.get(k_r0, 0.0)) for k_r0, fv in nb_mapped.items())
-                        cost2[ri_i][rj_j] = cost[ri_i][rj_j] + 0.85 * (1.0 - inter) + parent_pen
-                assign2 = _hungarian(cost2)
-                rmap: dict[int, int] = {}
-                qual_sum = 0.0
-                for ri_i, rj_j in enumerate(assign2):
-                    if rj_j >= 0 and cost[ri_i][rj_j] < 1.55:
-                        rmap[rts[ri_i]] = r0s[rj_j]
-                        qual_sum += math.exp(-cost[ri_i][rj_j] * 0.75)
-                    else:
-                        best_j = min(range(len(r0s)), key=lambda jj: cost2[ri_i][jj])
-                        if cost[ri_i][best_j] < 1.65:
-                            rmap[rts[ri_i]] = r0s[best_j]
-                            qual_sum += math.exp(-cost[ri_i][best_j] * 0.75) * 0.8
-                qual = qual_sum / max(1, len(rts))
+                if lib is not None:
+                    if t_packed[i] is None:
+                        nt = len(rts)
+                        rt_to_slot = {rt: sl for sl, rt in enumerate(rts)}
+                        t_rx = array("d", (ft.regions[r].rel_x for r in rts))
+                        t_ry = array("d", (ft.regions[r].rel_y for r in rts))
+                        t_lra = array("d", (math.log(max(1e-5, ft.regions[r].rel_area)) for r in rts))
+                        t_comp = array("d", (ft.regions[r].compactness for r in rts))
+                        t_asp = array("d", (ft.regions[r].aspect for r in rts))
+                        t_dep = array("i", (ft.regions[r].depth for r in rts))
+                        t_pslot = array("i", (
+                            0 if ft.regions[r].parent_id <= 0 else (rt_to_slot[ft.regions[r].parent_id] + 1 if ft.regions[r].parent_id in rt_to_slot else -1)
+                            for r in rts
+                        ))
+                        t_nb_off = array("i", [0])
+                        t_nb_slot = array("i")
+                        t_nb_frac = array("d")
+                        for r in rts:
+                            for nb, fv in ft.regions[r].neighbors.items():
+                                if nb == 0:
+                                    t_nb_slot.append(0)
+                                elif nb in rt_to_slot:
+                                    t_nb_slot.append(rt_to_slot[nb] + 1)
+                                else:
+                                    t_nb_slot.append(-1)
+                                t_nb_frac.append(fv)
+                            t_nb_off.append(len(t_nb_slot))
+                        if len(t_nb_slot) == 0:
+                            t_nb_slot.append(-1)
+                            t_nb_frac.append(0.0)
+                        t_packed[i] = (nt, t_rx, t_ry, t_lra, t_comp, t_asp, t_dep, t_pslot, t_nb_off, t_nb_slot, t_nb_frac)
+                    nt, t_rx, t_ry, t_lra, t_comp, t_asp, t_dep, t_pslot, t_nb_off, t_nb_slot, t_nb_frac = t_packed[i]  # type: ignore[misc]
+                    n0, z_rx, z_ry, z_lra, z_comp, z_asp, z_dep, z_pid, z_rids, z_nb_off, z_nb_id, z_nb_frac, max_r0_id = z_packed[j]
+                    out_r0 = array("i", [-1]) * nt
+                    qual = float(lib.cf_relock_object_pair(
+                        nt, n0,
+                        _f64_ptr(t_rx), _f64_ptr(t_ry), _f64_ptr(t_lra), _f64_ptr(t_comp), _f64_ptr(t_asp),
+                        _i32_ptr(t_dep), _i32_ptr(t_pslot), _i32_ptr(t_nb_off), _i32_ptr(t_nb_slot), _f64_ptr(t_nb_frac),
+                        _f64_ptr(z_rx), _f64_ptr(z_ry), _f64_ptr(z_lra), _f64_ptr(z_comp), _f64_ptr(z_asp),
+                        _i32_ptr(z_dep), _i32_ptr(z_pid), _i32_ptr(z_rids), _i32_ptr(z_nb_off), _i32_ptr(z_nb_id), _f64_ptr(z_nb_frac),
+                        max_r0_id, _i32_ptr(out_r0),
+                    ))
+                    rmap: dict[int, int] = {rts[ri_i]: out_r0[ri_i] for ri_i in range(nt) if out_r0[ri_i] >= 0}
+                else:
+                    cost = [[0.0] * len(r0s) for _ in range(len(rts))]
+                    for ri_i, rt in enumerate(rts):
+                        a = ft.regions[rt]
+                        log_ra = math.log(max(1e-5, a.rel_area))
+                        for rj_j, r0 in enumerate(r0s):
+                            b = fr0.regions[r0]
+                            log_rb = math.log(max(1e-5, b.rel_area))
+                            d_dep = 0.0 if a.depth == b.depth else (0.55 if abs(a.depth - b.depth) == 1 else 1.6)
+                            cost[ri_i][rj_j] = (
+                                2.6 * math.hypot(a.rel_x - b.rel_x, a.rel_y - b.rel_y)
+                                + 0.70 * abs(log_ra - log_rb)
+                                + 0.90 * abs(a.compactness - b.compactness)
+                                + 0.35 * abs(a.aspect - b.aspect) + d_dep
+                            )
+                    assign = _hungarian(cost, backend="python")
+                    init_r0 = {rts[ri_i]: r0s[rj_j] for ri_i, rj_j in enumerate(assign) if rj_j >= 0 and cost[ri_i][rj_j] < 1.35}
+                    cost2 = [[0.0] * len(r0s) for _ in range(len(rts))]
+                    for ri_i, rt in enumerate(rts):
+                        a = ft.regions[rt]
+                        nb_mapped: dict[int, float] = {}
+                        for nb, frac in a.neighbors.items():
+                            m0 = 0 if nb == 0 else init_r0.get(nb, -1)
+                            if m0 >= 0:
+                                nb_mapped[m0] = nb_mapped.get(m0, 0.0) + frac
+                        p_m0 = 0 if a.parent_id <= 0 else init_r0.get(a.parent_id, -1)
+                        for rj_j, r0 in enumerate(r0s):
+                            b = fr0.regions[r0]
+                            p0 = 0 if b.parent_id <= 0 else b.parent_id
+                            parent_pen = 0.0 if (p_m0 < 0 or p_m0 == p0) else 0.70
+                            inter = sum(min(fv, b.neighbors.get(k_r0, 0.0)) for k_r0, fv in nb_mapped.items())
+                            cost2[ri_i][rj_j] = cost[ri_i][rj_j] + 0.85 * (1.0 - inter) + parent_pen
+                    assign2 = _hungarian(cost2, backend="python")
+                    rmap = {}
+                    qual_sum = 0.0
+                    for ri_i, rj_j in enumerate(assign2):
+                        if rj_j >= 0 and cost[ri_i][rj_j] < 1.55:
+                            rmap[rts[ri_i]] = r0s[rj_j]
+                            qual_sum += math.exp(-cost[ri_i][rj_j] * 0.75)
+                        else:
+                            best_j = min(range(len(r0s)), key=lambda jj: cost2[ri_i][jj])
+                            if cost[ri_i][best_j] < 1.65:
+                                rmap[rts[ri_i]] = r0s[best_j]
+                                qual_sum += math.exp(-cost[ri_i][best_j] * 0.75) * 0.8
+                    qual = qual_sum / max(1, len(rts))
                 obj_maps[(i, j)] = (rmap, qual)
                 multi_w = 2.6 if len(kf0_multi) >= 2 else 0.35
                 area_w = 1.4 if len(kf0_multi) >= 2 else 0.30
                 obj_cost[i][j] = (1.0 - qual) * 2.5 + multi_w * d_ball + area_w * area_diff + 0.35 * abs(math.log(cnt_ratio))
-        for i, j in enumerate(_hungarian(obj_cost)):
+        for i, j in enumerate(_hungarian(obj_cost, backend=backend)):
             if j >= 0 and (i, j) in obj_maps:
                 rmap, qual = obj_maps[(i, j)]
                 if qual >= 0.55 and obj_cost[i][j] <= 2.3:
@@ -2424,6 +2634,18 @@ def _build_shot_cache(frames: list[FrameAnalysis], max_gap_px: int, ink_threshol
     fwd_in: list[list[list[tuple[int, float, float]]]] = [[[] for _ in range(f.n_regions)] for f in frames]
     bwd_in: list[list[list[tuple[int, float, float]]]] = [[[] for _ in range(f.n_regions)] for f in frames]
 
+    lib = None if backend == "python" else _try_load_c_accel()
+    flow_pyrs: list[bytearray] | None = None
+    if lib is not None and T > 1:
+        pbytes = int(lib.cf_flow_pyr_bytes(W, H))
+        if pbytes > 0:
+            flow_pyrs = []
+            for f in frames:
+                pb = bytearray(pbytes)
+                lib.cf_build_flow_pyr(_i32_ptr(f.edt_sq), W, H, _u8_ptr(pb))
+                flow_pyrs.append(pb)
+
+    W4, H4 = (W + 3) >> 2, (H + 3) >> 2
     for t in range(T - 1):
         fa, fb = frames[t], frames[t + 1]
         if fa.n_fg_objects == 1 and fb.n_fg_objects == 1:
@@ -2431,10 +2653,26 @@ def _build_shot_cache(frames: list[FrameAnalysis], max_gap_px: int, ink_threshol
             init_dy4 = int(math.floor(((fb.fg_bbox[1] + fb.fg_bbox[3]) - (fa.fg_bbox[1] + fa.fg_bbox[3])) * 0.125 + 0.5))
         else:
             init_dx4 = init_dy4 = 0
-        fx, fy = _dispatch_coarse_flow(fa.edt_sq, fb.edt_sq, W, H, init_dx4, init_dy4, backend)
-        fe = _build_pair_transitions(fa, fb, fx, fy, backend)
-        fx_b, fy_b = _dispatch_coarse_flow(fb.edt_sq, fa.edt_sq, W, H, -init_dx4, -init_dy4, backend)
-        be = _build_pair_transitions(fb, fa, fx_b, fy_b, backend)
+        if flow_pyrs is not None and lib is not None:
+            fx = array("f", [0.0]) * (W4 * H4)
+            fy = array("f", [0.0]) * (W4 * H4)
+            lib.cf_compute_coarse_flow_pyr(
+                _u8_ptr(flow_pyrs[t]), _u8_ptr(flow_pyrs[t + 1]),
+                _f32_ptr(fx), _f32_ptr(fy), W, H, int(init_dx4), int(init_dy4),
+            )
+            fe = _build_pair_transitions(fa, fb, fx, fy, backend)
+            fx_b = array("f", [0.0]) * (W4 * H4)
+            fy_b = array("f", [0.0]) * (W4 * H4)
+            lib.cf_compute_coarse_flow_pyr(
+                _u8_ptr(flow_pyrs[t + 1]), _u8_ptr(flow_pyrs[t]),
+                _f32_ptr(fx_b), _f32_ptr(fy_b), W, H, int(-init_dx4), int(-init_dy4),
+            )
+            be = _build_pair_transitions(fb, fa, fx_b, fy_b, backend)
+        else:
+            fx, fy = _dispatch_coarse_flow(fa.edt_sq, fb.edt_sq, W, H, init_dx4, init_dy4, backend)
+            fe = _build_pair_transitions(fa, fb, fx, fy, backend)
+            fx_b, fy_b = _dispatch_coarse_flow(fb.edt_sq, fa.edt_sq, W, H, -init_dx4, -init_dy4, backend)
+            be = _build_pair_transitions(fb, fa, fx_b, fy_b, backend)
 
         fwd_w: dict[tuple[int, int], float] = {}
         bwd_w: dict[tuple[int, int], float] = {}
@@ -2471,7 +2709,7 @@ def _build_shot_cache(frames: list[FrameAnalysis], max_gap_px: int, ink_threshol
         fwd_edges[t] = fe
         bwd_edges[t + 1] = be
 
-    obj_relock = _precompute_relock(frames, W, H)
+    obj_relock = _precompute_relock(frames, W, H, backend=backend)
     return ShotGraphCache(
         W, H, frames, fwd_edges, bwd_edges, fwd_in, bwd_in, obj_relock,
         max_gap_px, ink_threshold, denoise_mode, sliver_max_area, backend,
@@ -2664,7 +2902,7 @@ def analyze_shot_rgba(
         if len(buf) != expected_rgba:
             raise ValueError(f"Expected {expected_rgba} RGBA bytes, got {len(buf)}")
         if not absorb_kage_sen:
-            gray = rgba_to_gray_over_white(buf, width, height)
+            gray = rgba_to_gray_over_white(buf, width, height, backend=backend)
             seg_alpha, is_wall = _dispatch_extract_ink(gray, width, height, ink_threshold, denoise_mode, backend)
             disp_ink = seg_alpha
             kt: bytearray | None = None
@@ -2718,7 +2956,8 @@ def analyze_shot_bgra(
 ) -> ShotGraphCache:
     if not bgra_frames:
         raise ValueError("analyze_shot_bgra requires at least one frame")
-    return analyze_shot_rgba([bgra_to_rgba(b) for b in bgra_frames], width, height, **kwargs)
+    be = str(kwargs.get("backend", "auto"))
+    return analyze_shot_rgba([bgra_to_rgba(b, backend=be) for b in bgra_frames], width, height, **kwargs)
 
 
 def _derive_anime_shade_hex(base_hex: str, role: str) -> str:
@@ -3286,6 +3525,7 @@ def extract_seeds_from_bgra(
     seed_bgra: bytes | bytearray,
     palette_map: dict[tuple[int, int, int], int],
     swatches: list[Swatch],
+    backend: str = "auto",
 ) -> dict[int, int]:
     """Extract painted flat-color seed regions from Krita 8-bit BGRA buffer (zero NumPy!)."""
     rm = frame.region_map
@@ -3293,6 +3533,41 @@ def extract_seeds_from_bgra(
     N = frame.width * frame.height
     if len(seed_bgra) != N * 4:
         raise ValueError(f"Seed buffer size {len(seed_bgra)} != {N * 4}")
+    lib = None if backend == "python" else _try_load_c_accel()
+    if lib is not None and frame.n_regions > 1 and N > 0:
+        oa_arr = array("i", frame.open_areas) if frame.open_areas and len(frame.open_areas) >= frame.n_regions else None
+        oa_ptr = _i32_ptr(oa_arr) if oa_arr is not None else ctypes.POINTER(ctypes.c_int32)()
+        cap = frame.n_regions
+        out_rid = array("i", [0]) * cap
+        out_qk = array("i", [0]) * cap
+        out_rgb = array("i", [0]) * cap
+        cnt = int(lib.cf_extract_seeds_bgra(
+            _i32_ptr(rm), _i32_ptr(edt), _ro_ptr(seed_bgra), oa_ptr,
+            frame.n_regions, N, _i32_ptr(out_rid), _i32_ptr(out_qk), _i32_ptr(out_rgb), cap,
+        ))
+        if cnt < 0 and cnt != -2147483648:
+            cap = -cnt
+            out_rid = array("i", [0]) * cap
+            out_qk = array("i", [0]) * cap
+            out_rgb = array("i", [0]) * cap
+            cnt = int(lib.cf_extract_seeds_bgra(
+                _i32_ptr(rm), _i32_ptr(edt), _ro_ptr(seed_bgra), oa_ptr,
+                frame.n_regions, N, _i32_ptr(out_rid), _i32_ptr(out_qk), _i32_ptr(out_rgb), cap,
+            ))
+        if cnt >= 0:
+            edits: dict[int, int] = {}
+            for k in range(cnt):
+                r = out_rid[k]
+                top_q = out_qk[k]
+                rgb_pk = out_rgb[k]
+                q_key = ((top_q >> 16) & 255, (top_q >> 8) & 255, top_q & 255)
+                rgb = ((rgb_pk >> 16) & 255, (rgb_pk >> 8) & 255, rgb_pk & 255)
+                if q_key not in palette_map:
+                    new_id = len(swatches) + 1
+                    palette_map[q_key] = new_id
+                    swatches.append(Swatch(new_id, f"Color {new_id}", f"#{rgb[0]:02x}{rgb[1]:02x}{rgb[2]:02x}"))
+                edits[r] = palette_map[q_key]
+            return edits
     # Accumulate quantized color histogram per region; ignore ink-wall pixels (edt_sq == 0) so brush AA cannot bleed across ink.
     interior_counts: dict[int, dict[int, list[int]]] = {}
     wall_counts: dict[int, dict[int, list[int]]] = {}
@@ -3321,7 +3596,7 @@ def extract_seeds_from_bgra(
 
     oa = frame.open_areas
     all_r = sorted(set(interior_counts) | {r for r in wall_counts if oa and r < len(oa) and oa[r] == 0})
-    edits: dict[int, int] = {}
+    edits = {}
     for r in all_r:
         bins = interior_counts.get(r) or wall_counts[r]
         top_q, acc = max(bins.items(), key=lambda kv: kv[1][0])
@@ -3336,25 +3611,70 @@ def extract_seeds_from_bgra(
     return edits
 
 
-def render_flat_bgra(labels: array, swatches: list[Swatch]) -> bytes:
-    """Fast pure-stdlib BGRA rasterizer for Krita setPixelData()."""
-    lut: dict[int, bytes] = {}
+def _build_swatch_lut_bgra(swatches: list[Swatch]) -> tuple[bytearray, int]:
+    max_id = max((sw.id for sw in swatches if sw.id > 0), default=0)
+    lut_len = max_id + 1
+    lut = bytearray(lut_len * 4)
+    for sw in swatches:
+        if sw.id > 0:
+            r, g, b = hex_to_rgb(sw.hex)
+            o = sw.id * 4
+            lut[o] = b
+            lut[o + 1] = g
+            lut[o + 2] = r
+            lut[o + 3] = 255
+    return lut, lut_len
+
+
+def render_flat_bgra_from_regions(
+    region_map: array, region_labels: list[int], swatches: list[Swatch], backend: str = "auto"
+) -> bytes:
+    """Fused region_map -> BGRA rasterizer (zero intermediate label-frame allocation)."""
+    N = len(region_map)
+    lib = None if backend == "python" else _try_load_c_accel()
+    if lib is not None and N > 0 and len(region_labels) > 0:
+        lut, lut_len = _build_swatch_lut_bgra(swatches)
+        rl_arr = array("i", region_labels)
+        out = bytearray(N * 4)
+        lib.cf_render_flat_bgra_from_regions(
+            _i32_ptr(region_map), _i32_ptr(rl_arr), len(rl_arr), _u8_ptr(lut), lut_len, N, _u8_ptr(out)
+        )
+        return bytes(out)
+    lbls = array("i", (region_labels[r] for r in region_map))
+    return render_flat_bgra(lbls, swatches, backend="python")
+
+
+def render_flat_bgra(labels: array, swatches: list[Swatch], backend: str = "auto") -> bytes:
+    """Fast BGRA rasterizer for Krita setPixelData()."""
+    N = len(labels)
+    lib = None if backend == "python" else _try_load_c_accel()
+    if lib is not None and N > 0:
+        lut, lut_len = _build_swatch_lut_bgra(swatches)
+        out = bytearray(N * 4)
+        lib.cf_render_flat_bgra(_i32_ptr(labels), _u8_ptr(lut), lut_len, N, _u8_ptr(out))
+        return bytes(out)
+    lut_d: dict[int, bytes] = {}
     for sw in swatches:
         r, g, b = hex_to_rgb(sw.hex)
-        lut[sw.id] = bytes((b, g, r, 255))
+        lut_d[sw.id] = bytes((b, g, r, 255))
     zero = b"\x00\x00\x00\x00"
-    out = bytearray(len(labels) * 4)
+    out = bytearray(N * 4)
     for i, lbl in enumerate(labels):
         if lbl > 0:
-            px = lut.get(lbl, zero)
+            px = lut_d.get(lbl, zero)
             off = i * 4
             out[off:off + 4] = px
     return bytes(out)
 
 
-def render_shadow_bgra(shadow_alpha: bytearray, tint_hex: str = "#584c7a") -> bytes:
+def render_shadow_bgra(shadow_alpha: bytearray, tint_hex: str = "#584c7a", backend: str = "auto") -> bytes:
     r, g, b = hex_to_rgb(tint_hex)
-    out = bytearray(len(shadow_alpha) * 4)
+    N = len(shadow_alpha)
+    out = bytearray(N * 4)
+    lib = None if backend == "python" else _try_load_c_accel()
+    if lib is not None and N > 0:
+        lib.cf_render_shadow_bgra(_ro_ptr(shadow_alpha), N, r, g, b, _u8_ptr(out))
+        return bytes(out)
     for i, a in enumerate(shadow_alpha):
         if a > 0:
             off = i * 4
@@ -3365,9 +3685,14 @@ def render_shadow_bgra(shadow_alpha: bytearray, tint_hex: str = "#584c7a") -> by
     return bytes(out)
 
 
-def render_clean_ink_bgra(ink_alpha: bytearray) -> bytes:
+def render_clean_ink_bgra(ink_alpha: bytearray, backend: str = "auto") -> bytes:
     """Render kage-sen-stripped crisp black ink layer (transparent background) as Krita BGRA."""
-    out = bytearray(len(ink_alpha) * 4)
+    N = len(ink_alpha)
+    out = bytearray(N * 4)
+    lib = None if backend == "python" else _try_load_c_accel()
+    if lib is not None and N > 0:
+        lib.cf_render_clean_ink_bgra(_ro_ptr(ink_alpha), N, _u8_ptr(out))
+        return bytes(out)
     for i, a in enumerate(ink_alpha):
         if a > 0:
             off = i * 4

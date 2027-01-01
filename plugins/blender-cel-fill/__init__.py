@@ -2,12 +2,14 @@ from __future__ import annotations
 
 """Blender 4.3+ / 5.x Grease Pencil v3 Extension for cel-fill (zero pip, 1-click .zip)."""
 
+import threading
+
 import bpy
 from bpy.app.handlers import persistent
 from bpy.props import BoolProperty, FloatProperty, IntProperty, StringProperty
 from bpy.types import Operator, Panel, PropertyGroup
 
-from .gp_pipeline import run_on_blender_object
+from .gp_pipeline import _st, run_on_blender_object
 
 # Per-object triage state: (scene_name, obj_name) -> ([(fnum, rid, step_idx, total_in_frame, loops_3d), ...], cursor, loops_3d_by_frame)
 _UNCERTAIN_BY_OBJ: dict[
@@ -146,6 +148,8 @@ def _on_load_post(_dummy) -> None:
         _migrate_legacy_defaults()
     except Exception:
         pass
+    if not _st._C_TRIED:
+        threading.Thread(target=_st._try_load_c_accel, daemon=True).start()
 
 
 def _obj_key(context) -> tuple[str, str] | None:
@@ -411,6 +415,8 @@ def register():
         _migrate_legacy_defaults()
     except Exception:
         pass
+    if not _st._C_TRIED:
+        threading.Thread(target=_st._try_load_c_accel, daemon=True).start()
 
 
 def unregister():

@@ -3535,3 +3535,1261 @@ void cf_extract_kage_sen(
     cf_heap_ptr = saved_hp;
 #endif
 }
+
+#ifndef __wasm__
+/* ---------------------------------------------------------------------------
+ * Host-Only C99 Acceleration Helpers (Krita 5.3 / Blender 5.2 / Python)
+ * Strictly guarded by #ifndef __wasm__ so freestanding WASM stays untouched.
+ * --------------------------------------------------------------------------- */
+
+void cf_bgra_to_rgba(const uint8_t *bgra, uint8_t *rgba, int N) {
+    if (!bgra || !rgba || N <= 0) return;
+    for (int i = 0; i < N; i++) {
+        size_t o = (size_t)i * 4;
+        uint8_t b = bgra[o + 0];
+        uint8_t g = bgra[o + 1];
+        uint8_t r = bgra[o + 2];
+        uint8_t a = bgra[o + 3];
+        rgba[o + 0] = r;
+        rgba[o + 1] = g;
+        rgba[o + 2] = b;
+        rgba[o + 3] = a;
+    }
+}
+
+void cf_rgba_to_gray_over_white(const uint8_t *rgba, uint8_t *gray, int N) {
+    if (!rgba || !gray || N <= 0) return;
+    for (int i = 0; i < N; i++) {
+        size_t o = (size_t)i * 4;
+        int a = (int)rgba[o + 3];
+        int inv = 255 - a;
+        int r = ((int)rgba[o + 0] * a + 255 * inv + 127) / 255;
+        int g = ((int)rgba[o + 1] * a + 255 * inv + 127) / 255;
+        int b = ((int)rgba[o + 2] * a + 255 * inv + 127) / 255;
+        gray[i] = (uint8_t)((77 * r + 150 * g + 29 * b + 128) >> 8);
+    }
+}
+
+void cf_bgra_to_barrier_mask(const uint8_t *bgra, uint8_t *mask, int N, int alpha_thresh) {
+    if (!bgra || !mask || N <= 0) return;
+    for (int i = 0; i < N; i++) {
+        mask[i] = ((int)bgra[(size_t)i * 4 + 3] >= alpha_thresh) ? 1u : 0u;
+    }
+}
+
+void cf_render_labels_from_regions(
+    const int32_t *region_map,
+    const int32_t *region_labels,
+    int n_regions,
+    int N,
+    int32_t *out_labels
+) {
+    if (!region_map || !region_labels || !out_labels || n_regions <= 0 || N <= 0) return;
+    for (int i = 0; i < N; i++) {
+        int32_t r = region_map[i];
+        out_labels[i] = (r >= 0 && r < n_regions) ? region_labels[r] : 0;
+    }
+}
+
+void cf_render_flat_bgra_from_regions(
+    const int32_t *region_map,
+    const int32_t *region_labels,
+    int n_regions,
+    const uint8_t *lut_bgra,
+    int lut_len,
+    int N,
+    uint8_t *out_bgra
+) {
+    if (!region_map || !region_labels || !lut_bgra || !out_bgra || n_regions <= 0 || lut_len <= 0 || N <= 0) return;
+    uint32_t *reg_px = (uint32_t *)calloc((size_t)n_regions, sizeof(uint32_t));
+    if (!reg_px) return;
+    for (int r = 0; r < n_regions; r++) {
+        int32_t lbl = region_labels[r];
+        if (lbl > 0 && lbl < lut_len) {
+            memcpy(&reg_px[r], lut_bgra + (size_t)lbl * 4, 4);
+        }
+    }
+    for (int i = 0; i < N; i++) {
+        int32_t r = region_map[i];
+        uint32_t px = (r >= 0 && r < n_regions) ? reg_px[r] : 0u;
+        memcpy(out_bgra + (size_t)i * 4, &px, 4);
+    }
+    free(reg_px);
+}
+
+void cf_render_flat_bgra(
+    const int32_t *labels,
+    const uint8_t *lut_bgra,
+    int lut_len,
+    int N,
+    uint8_t *out_bgra
+) {
+    if (!labels || !lut_bgra || !out_bgra || lut_len <= 0 || N <= 0) return;
+    uint32_t *lut32 = (uint32_t *)calloc((size_t)lut_len, sizeof(uint32_t));
+    if (!lut32) return;
+    for (int k = 1; k < lut_len; k++) {
+        memcpy(&lut32[k], lut_bgra + (size_t)k * 4, 4);
+    }
+    for (int i = 0; i < N; i++) {
+        int32_t lbl = labels[i];
+        uint32_t px = (lbl > 0 && lbl < lut_len) ? lut32[lbl] : 0u;
+        memcpy(out_bgra + (size_t)i * 4, &px, 4);
+    }
+    free(lut32);
+}
+
+void cf_render_clean_ink_bgra(const uint8_t *ink_alpha, int N, uint8_t *out_bgra) {
+    if (!ink_alpha || !out_bgra || N <= 0) return;
+    memset(out_bgra, 0, (size_t)N * 4);
+    for (int i = 0; i < N; i++) {
+        uint8_t a = ink_alpha[i];
+        if (a) {
+            size_t o = (size_t)i * 4;
+            out_bgra[o + 0] = 18;
+            out_bgra[o + 1] = 18;
+            out_bgra[o + 2] = 18;
+            out_bgra[o + 3] = a;
+        }
+    }
+}
+
+void cf_render_shadow_bgra(
+    const uint8_t *shadow_alpha,
+    int N,
+    uint8_t r,
+    uint8_t g,
+    uint8_t b,
+    uint8_t *out_bgra
+) {
+    if (!shadow_alpha || !out_bgra || N <= 0) return;
+    memset(out_bgra, 0, (size_t)N * 4);
+    for (int i = 0; i < N; i++) {
+        uint8_t a = shadow_alpha[i];
+        if (a) {
+            size_t o = (size_t)i * 4;
+            out_bgra[o + 0] = b;
+            out_bgra[o + 1] = g;
+            out_bgra[o + 2] = r;
+            out_bgra[o + 3] = a;
+        }
+    }
+}
+
+void cf_overlap_row_col_sums(
+    const int32_t *ov_flat,
+    int na,
+    int nb,
+    int32_t *row_sums,
+    int32_t *col_sums
+) {
+    if (!ov_flat || !row_sums || !col_sums || na <= 0 || nb <= 0) return;
+    memset(col_sums, 0, (size_t)nb * sizeof(int32_t));
+    for (int r = 0; r < na; r++) {
+        const int32_t *row = ov_flat + (size_t)r * nb;
+        int32_t rs = 0;
+        for (int s = 0; s < nb; s++) {
+            int32_t v = row[s];
+            if (v) {
+                rs += v;
+                col_sums[s] += v;
+            }
+        }
+        row_sums[r] = rs > 1 ? rs : 1;
+    }
+    for (int s = 0; s < nb; s++) {
+        if (col_sums[s] < 1) col_sums[s] = 1;
+    }
+}
+
+typedef struct {
+    uint64_t key;
+    int32_t v[5]; /* [tot, ch1, ch2, ch3, kc] */
+} CfKagePairEntry;
+
+static inline uint32_t cf_hash_u64(uint64_t x) {
+    x ^= x >> 33;
+    x *= 0xff51afd7ed558ccdULL;
+    x ^= x >> 33;
+    x *= 0xc4ceb9fe1a85ec53ULL;
+    x ^= x >> 33;
+    return (uint32_t)x;
+}
+
+static int cf_kb_add(
+    CfKagePairEntry **tab_p,
+    uint32_t *cap_p,
+    uint32_t *used_p,
+    int32_t r0,
+    int32_t r1,
+    uint8_t k0,
+    uint8_t k1
+) {
+    if (r0 > r1) { int32_t t = r0; r0 = r1; r1 = t; }
+    uint64_t key = (((uint64_t)(uint32_t)r0) << 32) | (uint64_t)(uint32_t)r1;
+    if ((*used_p) * 2 >= (*cap_p)) {
+        uint32_t old_cap = *cap_p;
+        uint32_t new_cap = old_cap << 1;
+        CfKagePairEntry *nt = (CfKagePairEntry *)calloc((size_t)new_cap, sizeof(CfKagePairEntry));
+        if (!nt) return 0;
+        uint32_t nmask = new_cap - 1u;
+        CfKagePairEntry *ot = *tab_p;
+        for (uint32_t i = 0; i < old_cap; i++) {
+            if (ot[i].key) {
+                uint32_t slot = cf_hash_u64(ot[i].key) & nmask;
+                while (nt[slot].key) slot = (slot + 1u) & nmask;
+                nt[slot] = ot[i];
+            }
+        }
+        free(ot);
+        *tab_p = nt;
+        *cap_p = new_cap;
+    }
+    CfKagePairEntry *tab = *tab_p;
+    uint32_t mask = (*cap_p) - 1u;
+    uint32_t slot = cf_hash_u64(key) & mask;
+    while (tab[slot].key && tab[slot].key != key) {
+        slot = (slot + 1u) & mask;
+    }
+    if (!tab[slot].key) {
+        tab[slot].key = key;
+        (*used_p)++;
+    }
+    tab[slot].v[0]++;
+    if (k0 > 0 || k1 > 0) {
+        tab[slot].v[4]++;
+        if (k0 >= 1 && k0 <= 3) tab[slot].v[k0]++;
+        if (k1 >= 1 && k1 <= 3 && k1 != k0) tab[slot].v[k1]++;
+    }
+    return 1;
+}
+
+int cf_kage_borders(
+    const int32_t *region_map,
+    const uint8_t *kage_map,
+    int W,
+    int H,
+    int n_regions,
+    int32_t *out_a,
+    int32_t *out_b,
+    int32_t *out_ch,
+    int max_out
+) {
+    if (!region_map || !kage_map || !out_a || !out_b || !out_ch || !cf_dims_ok(W, H) || n_regions <= 1 || max_out <= 0) {
+        return 0;
+    }
+    uint32_t cap = 4096u;
+    uint32_t used = 0u;
+    CfKagePairEntry *tab = (CfKagePairEntry *)calloc((size_t)cap, sizeof(CfKagePairEntry));
+    if (!tab) return INT32_MIN;
+
+    for (int y = 0; y < H; y++) {
+        const int32_t *rrow = region_map + (size_t)y * W;
+        const uint8_t *krow = kage_map + (size_t)y * W;
+        for (int x = 0; x < W - 1; x++) {
+            int32_t r0 = rrow[x];
+            int32_t r1 = rrow[x + 1];
+            if (r0 != r1 && r0 > 0 && r1 > 0 && r0 < n_regions && r1 < n_regions) {
+                if (!cf_kb_add(&tab, &cap, &used, r0, r1, krow[x], krow[x + 1])) {
+                    free(tab);
+                    return INT32_MIN;
+                }
+            }
+        }
+    }
+    for (int y = 0; y < H - 1; y++) {
+        const int32_t *rrow = region_map + (size_t)y * W;
+        const int32_t *nrow = rrow + W;
+        const uint8_t *krow = kage_map + (size_t)y * W;
+        const uint8_t *nkrow = krow + W;
+        for (int x = 0; x < W; x++) {
+            int32_t r0 = rrow[x];
+            int32_t r1 = nrow[x];
+            if (r0 != r1 && r0 > 0 && r1 > 0 && r0 < n_regions && r1 < n_regions) {
+                if (!cf_kb_add(&tab, &cap, &used, r0, r1, krow[x], nkrow[x])) {
+                    free(tab);
+                    return INT32_MIN;
+                }
+            }
+        }
+    }
+
+    int count = 0;
+    for (uint32_t i = 0; i < cap; i++) {
+        if (!tab[i].key) continue;
+        int32_t tot = tab[i].v[0];
+        int32_t kc = tab[i].v[4];
+        if (kc < 2 || (kc * 4 < tot && kc < 16)) continue;
+        int32_t best_ch = 1;
+        int32_t best_v = tab[i].v[1];
+        if (tab[i].v[2] > best_v) { best_v = tab[i].v[2]; best_ch = 2; }
+        if (tab[i].v[3] > best_v) { best_v = tab[i].v[3]; best_ch = 3; }
+        if (best_v > 0) {
+            if (count < max_out) {
+                out_a[count] = (int32_t)(tab[i].key >> 32);
+                out_b[count] = (int32_t)(tab[i].key & 0xFFFFFFFFULL);
+                out_ch[count] = best_ch;
+            }
+            count++;
+        }
+    }
+    free(tab);
+    return (count <= max_out) ? count : -count;
+}
+
+typedef struct {
+    int32_t qk;
+    int32_t cnt;
+    int64_t sr, sg, sb;
+    int32_t next;
+} CfSeedBin;
+
+typedef struct {
+    uint64_t key; /* (((uint64_t)r << 25) | ((uint64_t)is_wall << 24) | (uint64_t)qk) + 1 */
+    int32_t bin_idx;
+} CfSeedHash;
+
+int cf_extract_seeds_bgra(
+    const int32_t *region_map,
+    const int32_t *edt_sq,
+    const uint8_t *seed_bgra,
+    const int32_t *open_areas,
+    int n_regions,
+    int N,
+    int32_t *out_rid,
+    int32_t *out_qkey,
+    int32_t *out_rgb,
+    int max_out
+) {
+    if (!region_map || !edt_sq || !seed_bgra || !out_rid || !out_qkey || !out_rgb || n_regions <= 1 || N <= 0 || max_out <= 0) {
+        return 0;
+    }
+    int32_t *in_head = (int32_t *)malloc((size_t)n_regions * sizeof(int32_t));
+    int32_t *in_tail = (int32_t *)malloc((size_t)n_regions * sizeof(int32_t));
+    int32_t *wl_head = (int32_t *)malloc((size_t)n_regions * sizeof(int32_t));
+    int32_t *wl_tail = (int32_t *)malloc((size_t)n_regions * sizeof(int32_t));
+    int bin_cap = 2048;
+    int n_bins = 0;
+    CfSeedBin *bins = (CfSeedBin *)malloc((size_t)bin_cap * sizeof(CfSeedBin));
+    uint32_t hcap = 4096u;
+    uint32_t hused = 0u;
+    CfSeedHash *htab = (CfSeedHash *)calloc((size_t)hcap, sizeof(CfSeedHash));
+    if (!in_head || !in_tail || !wl_head || !wl_tail || !bins || !htab) {
+        free(in_head); free(in_tail); free(wl_head); free(wl_tail); free(bins); free(htab);
+        return INT32_MIN;
+    }
+    for (int r = 0; r < n_regions; r++) {
+        in_head[r] = in_tail[r] = wl_head[r] = wl_tail[r] = -1;
+    }
+
+    for (int i = 0; i < N; i++) {
+        size_t off = (size_t)i * 4;
+        if (seed_bgra[off + 3] < 128) continue;
+        int32_t r = region_map[i];
+        if (r <= 0 || r >= n_regions) continue;
+        int b = (int)seed_bgra[off + 0];
+        int g = (int)seed_bgra[off + 1];
+        int red = (int)seed_bgra[off + 2];
+        int32_t qk = ((red & 0xFC) << 16) | ((g & 0xFC) << 8) | (b & 0xFC);
+        int is_wall = (edt_sq[i] > 0) ? 0 : 1;
+        uint64_t key = ((((uint64_t)(uint32_t)r) << 25) | (((uint64_t)(uint32_t)is_wall) << 24) | (uint64_t)(uint32_t)qk) + 1ULL;
+
+        if (hused * 2 >= hcap) {
+            uint32_t ncap = hcap << 1;
+            CfSeedHash *nt = (CfSeedHash *)calloc((size_t)ncap, sizeof(CfSeedHash));
+            if (!nt) {
+                free(in_head); free(in_tail); free(wl_head); free(wl_tail); free(bins); free(htab);
+                return INT32_MIN;
+            }
+            uint32_t nmask = ncap - 1u;
+            for (uint32_t k = 0; k < hcap; k++) {
+                if (htab[k].key) {
+                    uint32_t s = cf_hash_u64(htab[k].key) & nmask;
+                    while (nt[s].key) s = (s + 1u) & nmask;
+                    nt[s] = htab[k];
+                }
+            }
+            free(htab);
+            htab = nt;
+            hcap = ncap;
+        }
+        uint32_t mask = hcap - 1u;
+        uint32_t slot = cf_hash_u64(key) & mask;
+        while (htab[slot].key && htab[slot].key != key) slot = (slot + 1u) & mask;
+        if (!htab[slot].key) {
+            if (n_bins >= bin_cap) {
+                int nc = bin_cap << 1;
+                CfSeedBin *nb = (CfSeedBin *)realloc(bins, (size_t)nc * sizeof(CfSeedBin));
+                if (!nb) {
+                    free(in_head); free(in_tail); free(wl_head); free(wl_tail); free(bins); free(htab);
+                    return INT32_MIN;
+                }
+                bins = nb;
+                bin_cap = nc;
+            }
+            int bi = n_bins++;
+            bins[bi].qk = qk;
+            bins[bi].cnt = 1;
+            bins[bi].sr = red;
+            bins[bi].sg = g;
+            bins[bi].sb = b;
+            bins[bi].next = -1;
+            htab[slot].key = key;
+            htab[slot].bin_idx = bi;
+            hused++;
+            int32_t *hd = is_wall ? wl_head : in_head;
+            int32_t *tl = is_wall ? wl_tail : in_tail;
+            if (hd[r] < 0) {
+                hd[r] = tl[r] = bi;
+            } else {
+                bins[tl[r]].next = bi;
+                tl[r] = bi;
+            }
+        } else {
+            CfSeedBin *bn = &bins[htab[slot].bin_idx];
+            bn->cnt++;
+            bn->sr += red;
+            bn->sg += g;
+            bn->sb += b;
+        }
+    }
+
+    int count = 0;
+    for (int r = 1; r < n_regions; r++) {
+        int32_t head = in_head[r];
+        if (head < 0) {
+            if (wl_head[r] >= 0 && open_areas && open_areas[r] == 0) {
+                head = wl_head[r];
+            }
+        }
+        if (head < 0) continue;
+        int best_bi = head;
+        int32_t best_cnt = bins[head].cnt;
+        for (int bi = bins[head].next; bi >= 0; bi = bins[bi].next) {
+            if (bins[bi].cnt > best_cnt) {
+                best_cnt = bins[bi].cnt;
+                best_bi = bi;
+            }
+        }
+        if (count < max_out) {
+            const CfSeedBin *bn = &bins[best_bi];
+            int32_t rr = (int32_t)(bn->sr / bn->cnt);
+            int32_t gg = (int32_t)(bn->sg / bn->cnt);
+            int32_t bb = (int32_t)(bn->sb / bn->cnt);
+            out_rid[count] = r;
+            out_qkey[count] = bn->qk;
+            out_rgb[count] = (rr << 16) | (gg << 8) | bb;
+        }
+        count++;
+    }
+
+    free(in_head); free(in_tail); free(wl_head); free(wl_tail); free(bins); free(htab);
+    return (count <= max_out) ? count : -count;
+}
+
+double cf_relock_object_pair(
+    int nt,
+    int n0,
+    const double *t_rel_x,
+    const double *t_rel_y,
+    const double *t_log_ra,
+    const double *t_comp,
+    const double *t_asp,
+    const int32_t *t_dep,
+    const int32_t *t_parent_slot, /* 0 if parent<=0, -1 if outside ot, else 1+slot */
+    const int32_t *t_nb_off,
+    const int32_t *t_nb_slot,     /* 0 if nb==0, -1 if outside ot, else 1+slot */
+    const double *t_nb_frac,
+    const double *z_rel_x,
+    const double *z_rel_y,
+    const double *z_log_ra,
+    const double *z_comp,
+    const double *z_asp,
+    const int32_t *z_dep,
+    const int32_t *z_parent_id,
+    const int32_t *z_rids,
+    const int32_t *z_nb_off,
+    const int32_t *z_nb_id,
+    const double *z_nb_frac,
+    int max_r0_id,
+    int32_t *out_r0
+) {
+    if (nt <= 0 || n0 <= 0 || !out_r0 || max_r0_id < 0 || max_r0_id > 65536 ||
+        !t_rel_x || !t_rel_y || !t_log_ra || !t_comp || !t_asp || !t_dep || !t_parent_slot ||
+        !t_nb_off || !t_nb_slot || !t_nb_frac ||
+        !z_rel_x || !z_rel_y || !z_log_ra || !z_comp || !z_asp || !z_dep || !z_parent_id || !z_rids ||
+        !z_nb_off || !z_nb_id || !z_nb_frac) {
+        return 0.0;
+    }
+    for (int i = 0; i < nt; i++) {
+        out_r0[i] = -1;
+        if (t_nb_off[i] < 0 || t_nb_off[i] > t_nb_off[i + 1]) return 0.0;
+    }
+    for (int j = 0; j < n0; j++) {
+        if (z_nb_off[j] < 0 || z_nb_off[j] > z_nb_off[j + 1]) return 0.0;
+    }
+    size_t nm = (size_t)nt * (size_t)n0;
+    size_t r0_slots = (size_t)max_r0_id + 1u;
+    double *cost = (double *)malloc(nm * sizeof(double));
+    double *cost2 = (double *)malloc(nm * sizeof(double));
+    int32_t *assign = (int32_t *)malloc((size_t)nt * sizeof(int32_t));
+    int32_t *init_r0 = (int32_t *)malloc((size_t)nt * sizeof(int32_t));
+    double *b_nb_lut = (double *)calloc(r0_slots, sizeof(double));
+    int32_t *m0_keys = (int32_t *)malloc(r0_slots * sizeof(int32_t));
+    double *m0_vals = (double *)malloc(r0_slots * sizeof(double));
+    int32_t *m0_pos = (int32_t *)malloc(r0_slots * sizeof(int32_t));
+    if (!cost || !cost2 || !assign || !init_r0 || !b_nb_lut || !m0_keys || !m0_vals || !m0_pos) {
+        free(cost); free(cost2); free(assign); free(init_r0);
+        free(b_nb_lut); free(m0_keys); free(m0_vals); free(m0_pos);
+        return 0.0;
+    }
+    for (int k = 0; k <= max_r0_id; k++) m0_pos[k] = -1;
+
+    for (int i = 0; i < nt; i++) {
+        double ax = t_rel_x[i], ay = t_rel_y[i], alra = t_log_ra[i], ac = t_comp[i], aa = t_asp[i];
+        int32_t ad = t_dep[i];
+        double *crow = cost + (size_t)i * n0;
+        for (int j = 0; j < n0; j++) {
+            int32_t dd = ad - z_dep[j];
+            if (dd < 0) dd = -dd;
+            double d_dep = (dd == 0) ? 0.0 : ((dd == 1) ? 0.55 : 1.6);
+            crow[j] = 2.6 * hypot(ax - z_rel_x[j], ay - z_rel_y[j])
+                + 0.70 * fabs(alra - z_log_ra[j])
+                + 0.90 * fabs(ac - z_comp[j])
+                + 0.35 * fabs(aa - z_asp[j])
+                + d_dep;
+        }
+    }
+
+    cf_hungarian_f64(cost, nt, n0, assign);
+    for (int i = 0; i < nt; i++) {
+        int32_t j = assign[i];
+        init_r0[i] = (j >= 0 && j < n0 && cost[(size_t)i * n0 + j] < 1.35) ? z_rids[j] : -1;
+    }
+
+    /* Pre-map each i's neighbor histogram once, then evaluate cost2[i][j] using fast b_nb_lut per j */
+    int32_t *imap_off = (int32_t *)malloc((size_t)(nt + 1) * sizeof(int32_t));
+    int32_t total_tnb = t_nb_off[nt];
+    int32_t *imap_key = (int32_t *)malloc((size_t)(total_tnb > 0 ? total_tnb : 1) * sizeof(int32_t));
+    double *imap_val = (double *)malloc((size_t)(total_tnb > 0 ? total_tnb : 1) * sizeof(double));
+    int32_t *p_m0_arr = (int32_t *)malloc((size_t)nt * sizeof(int32_t));
+    if (!imap_off || !imap_key || !imap_val || !p_m0_arr) {
+        free(imap_off); free(imap_key); free(imap_val); free(p_m0_arr);
+        free(cost); free(cost2); free(assign); free(init_r0);
+        free(b_nb_lut); free(m0_keys); free(m0_vals); free(m0_pos);
+        return 0.0;
+    }
+
+    int32_t map_cur = 0;
+    for (int i = 0; i < nt; i++) {
+        imap_off[i] = map_cur;
+        int32_t ps = t_parent_slot[i];
+        p_m0_arr[i] = (ps == 0) ? 0 : ((ps > 0 && ps <= nt) ? init_r0[ps - 1] : -1);
+        int n_mk = 0;
+        int32_t t0 = t_nb_off[i], t1 = t_nb_off[i + 1];
+        for (int k = t0; k < t1; k++) {
+            int32_t sl = t_nb_slot[k];
+            int32_t m0 = (sl == 0) ? 0 : ((sl > 0 && sl <= nt) ? init_r0[sl - 1] : -1);
+            if (m0 >= 0 && m0 <= max_r0_id) {
+                int32_t pos = m0_pos[m0];
+                if (pos < 0) {
+                    pos = n_mk++;
+                    m0_pos[m0] = pos;
+                    m0_keys[pos] = m0;
+                    m0_vals[pos] = t_nb_frac[k];
+                } else {
+                    m0_vals[pos] += t_nb_frac[k];
+                }
+            }
+        }
+        for (int k = 0; k < n_mk; k++) {
+            imap_key[map_cur] = m0_keys[k];
+            imap_val[map_cur] = m0_vals[k];
+            m0_pos[m0_keys[k]] = -1;
+            map_cur++;
+        }
+    }
+    imap_off[nt] = map_cur;
+
+    for (int j = 0; j < n0; j++) {
+        int32_t z0 = z_nb_off[j], z1 = z_nb_off[j + 1];
+        for (int k = z0; k < z1; k++) {
+            int32_t id = z_nb_id[k];
+            if (id >= 0 && id <= max_r0_id) b_nb_lut[id] = z_nb_frac[k];
+        }
+        int32_t p0 = z_parent_id[j];
+        for (int i = 0; i < nt; i++) {
+            int32_t p_m0 = p_m0_arr[i];
+            double parent_pen = (p_m0 < 0 || p_m0 == p0) ? 0.0 : 0.70;
+            double inter = 0.0;
+            int32_t m0_s = imap_off[i], m0_e = imap_off[i + 1];
+            for (int k = m0_s; k < m0_e; k++) {
+                double bv = b_nb_lut[imap_key[k]];
+                double fv = imap_val[k];
+                inter += (fv < bv) ? fv : bv;
+            }
+            cost2[(size_t)i * n0 + j] = cost[(size_t)i * n0 + j] + 0.85 * (1.0 - inter) + parent_pen;
+        }
+        for (int k = z0; k < z1; k++) {
+            int32_t id = z_nb_id[k];
+            if (id >= 0 && id <= max_r0_id) b_nb_lut[id] = 0.0;
+        }
+    }
+
+    cf_hungarian_f64(cost2, nt, n0, assign);
+    double qual_sum = 0.0;
+    for (int i = 0; i < nt; i++) {
+        int32_t j = assign[i];
+        const double *crow = cost + (size_t)i * n0;
+        const double *c2row = cost2 + (size_t)i * n0;
+        if (j >= 0 && j < n0 && crow[j] < 1.55) {
+            out_r0[i] = z_rids[j];
+            qual_sum += exp(-crow[j] * 0.75);
+        } else {
+            int best_j = 0;
+            double best_v = c2row[0];
+            for (int jj = 1; jj < n0; jj++) {
+                if (c2row[jj] < best_v) {
+                    best_v = c2row[jj];
+                    best_j = jj;
+                }
+            }
+            if (crow[best_j] < 1.65) {
+                out_r0[i] = z_rids[best_j];
+                qual_sum += exp(-crow[best_j] * 0.75) * 0.8;
+            }
+        }
+    }
+
+    free(imap_off); free(imap_key); free(imap_val); free(p_m0_arr);
+    free(cost); free(cost2); free(assign); free(init_r0);
+    free(b_nb_lut); free(m0_keys); free(m0_vals); free(m0_pos);
+    return qual_sum / (double)nt;
+}
+
+static inline void cf_blend_pixel_over_host(
+    uint8_t *buf, size_t off, uint8_t r, uint8_t g, uint8_t b, int a, int dark_dom
+) {
+    if (a <= 0) return;
+    if (dark_dom) {
+        if (a >= 255) {
+            buf[off + 0] = r; buf[off + 1] = g; buf[off + 2] = b; buf[off + 3] = 255;
+        } else {
+            int inv = 255 - a;
+            buf[off + 0] = (uint8_t)((r * a + buf[off + 0] * inv + 127) / 255);
+            buf[off + 1] = (uint8_t)((g * a + buf[off + 1] * inv + 127) / 255);
+            buf[off + 2] = (uint8_t)((b * a + buf[off + 2] * inv + 127) / 255);
+            int na = a + (buf[off + 3] * inv + 127) / 255;
+            buf[off + 3] = (uint8_t)(na > 255 ? 255 : na);
+        }
+    } else {
+        if (buf[off + 3] == 0 || (buf[off + 0] > 235 && buf[off + 1] > 235 && buf[off + 2] > 235)) {
+            if (a >= 255 || buf[off + 3] == 0) {
+                buf[off + 0] = r; buf[off + 1] = g; buf[off + 2] = b; buf[off + 3] = (uint8_t)a;
+            } else {
+                int inv = 255 - a;
+                buf[off + 0] = (uint8_t)((r * a + buf[off + 0] * inv + 127) / 255);
+                buf[off + 1] = (uint8_t)((g * a + buf[off + 1] * inv + 127) / 255);
+                buf[off + 2] = (uint8_t)((b * a + buf[off + 2] * inv + 127) / 255);
+                int na = a + (buf[off + 3] * inv + 127) / 255;
+                buf[off + 3] = (uint8_t)(na > 255 ? 255 : na);
+            }
+        }
+    }
+}
+
+static inline void cf_draw_disk_rgba_host(
+    uint8_t *buf, int W, int H, int cx, int cy, int rad, uint8_t r, uint8_t g, uint8_t b, int a, int dark_dom
+) {
+    if (a <= 0 || rad < 0) return;
+    if (rad > 4096) rad = 4096;
+    if ((int64_t)cx + (int64_t)rad < 0 || (int64_t)cx - (int64_t)rad >= W ||
+        (int64_t)cy + (int64_t)rad < 0 || (int64_t)cy - (int64_t)rad >= H) {
+        return;
+    }
+    int64_t r2 = (int64_t)rad * (int64_t)rad;
+    int64_t y0_64 = (int64_t)cy - rad; int y0 = y0_64 < 0 ? 0 : (int)y0_64;
+    int64_t y1_64 = (int64_t)cy + rad; int y1 = y1_64 >= H ? (H - 1) : (int)y1_64;
+    int64_t x0_64 = (int64_t)cx - rad; int x0 = x0_64 < 0 ? 0 : (int)x0_64;
+    int64_t x1_64 = (int64_t)cx + rad; int x1 = x1_64 >= W ? (W - 1) : (int)x1_64;
+    for (int y = y0; y <= y1; y++) {
+        int64_t dy = (int64_t)y - cy;
+        int64_t dy2 = dy * dy;
+        size_t row = (size_t)y * (size_t)W;
+        for (int x = x0; x <= x1; x++) {
+            int64_t dx = (int64_t)x - cx;
+            if (dx * dx + dy2 <= r2) {
+                cf_blend_pixel_over_host(buf, (row + (size_t)x) * 4, r, g, b, a, dark_dom);
+            }
+        }
+    }
+}
+
+static inline int cf_clamp_coord_i(double v) {
+    if (!isfinite(v)) return -1000000;
+    if (v < -1000000.0) return -1000000;
+    if (v > 1000000.0) return 1000000;
+    return (int)llrint(v);
+}
+
+static inline int cf_clamp_rad_i(double v) {
+    if (!isfinite(v) || v < 1.0) return 1;
+    if (v > 4096.0) return 4096;
+    int r = (int)llrint(v);
+    return r < 1 ? 1 : (r > 4096 ? 4096 : r);
+}
+
+void cf_raster_polyline_rgba(
+    uint8_t *buf,
+    int W,
+    int H,
+    const double *pts_xy,
+    const double *radii,
+    int n_pts,
+    uint8_t r,
+    uint8_t g,
+    uint8_t b,
+    uint8_t a,
+    int cyclic
+) {
+    if (!buf || !pts_xy || !cf_dims_ok(W, H) || n_pts <= 0 || a == 0) return;
+    int dark_dom = (r < 64 && g < 64 && b < 64) ? 1 : 0;
+    if (n_pts == 1) {
+        if (!isfinite(pts_xy[0]) || !isfinite(pts_xy[1])) return;
+        int rad = cf_clamp_rad_i(radii ? radii[0] : 1.5);
+        cf_draw_disk_rgba_host(buf, W, H, cf_clamp_coord_i(pts_xy[0]), cf_clamp_coord_i(pts_xy[1]), rad, r, g, b, (int)a, dark_dom);
+        return;
+    }
+    int segs = (cyclic && n_pts > 2) ? n_pts : (n_pts - 1);
+    for (int i = 0; i < segs; i++) {
+        int j = (i + 1) % n_pts;
+        double x0 = pts_xy[i * 2 + 0], y0 = pts_xy[i * 2 + 1];
+        double x1 = pts_xy[j * 2 + 0], y1 = pts_xy[j * 2 + 1];
+        if (!isfinite(x0) || !isfinite(y0) || !isfinite(x1) || !isfinite(y1)) continue;
+        double r0 = (radii && isfinite(radii[i])) ? radii[i] : 1.5;
+        double r1 = (radii && isfinite(radii[j])) ? radii[j] : r0;
+        double dist = hypot(x1 - x0, y1 - y0);
+        if (!isfinite(dist)) continue;
+        double steps_d = ceil(dist * 1.25);
+        int steps = (steps_d < 1.0) ? 1 : ((steps_d > 65536.0) ? 65536 : (int)steps_d);
+        for (int s = 0; s <= steps; s++) {
+            double t = (double)s / (double)steps;
+            int px = cf_clamp_coord_i(x0 + (x1 - x0) * t);
+            int py = cf_clamp_coord_i(y0 + (y1 - y0) * t);
+            int rad = cf_clamp_rad_i(r0 + (r1 - r0) * t);
+            cf_draw_disk_rgba_host(buf, W, H, px, py, rad, r, g, b, (int)a, dark_dom);
+        }
+    }
+}
+
+typedef struct {
+    double x0, y0, inv_m;
+    int ys0, ys1;
+} CfScanEdge;
+
+static inline void cf_sort_doubles(double *a, int n) {
+    for (int i = 1; i < n; i++) {
+        double v = a[i];
+        int j = i - 1;
+        while (j >= 0 && a[j] > v) {
+            a[j + 1] = a[j];
+            j--;
+        }
+        a[j + 1] = v;
+    }
+}
+
+void cf_raster_compound_polys_rgba(
+    uint8_t *buf,
+    int W,
+    int H,
+    const double *pts_xy,
+    const int32_t *poly_offsets,
+    int n_polys,
+    uint8_t r,
+    uint8_t g,
+    uint8_t b,
+    uint8_t a,
+    int overwrite
+) {
+    if (!buf || !pts_xy || !poly_offsets || !cf_dims_ok(W, H) || n_polys <= 0 || a == 0) return;
+    int total_edges = 0;
+    for (int p = 0; p < n_polys; p++) {
+        int n = poly_offsets[p + 1] - poly_offsets[p];
+        if (n >= 3) total_edges += n;
+    }
+    if (total_edges == 0) return;
+
+    int dark_dom = (r < 64 && g < 64 && b < 64) ? 1 : 0;
+    int ss = overwrite ? 1 : ((W >= 1000 || H >= 1000) ? 2 : 3);
+    int Ws = W * ss;
+    int Hs = H * ss;
+    double ssf = (double)ss;
+
+    CfScanEdge *edges = (CfScanEdge *)malloc((size_t)total_edges * sizeof(CfScanEdge));
+    int32_t *row_cnt = (int32_t *)calloc((size_t)Hs, sizeof(int32_t));
+    if (!edges || !row_cnt) { free(edges); free(row_cnt); return; }
+
+    int ne = 0;
+    int y_lo = Hs, y_hi = -1;
+    size_t total_refs = 0;
+    for (int p = 0; p < n_polys; p++) {
+        int s0 = poly_offsets[p];
+        int n = poly_offsets[p + 1] - s0;
+        if (n < 3) continue;
+        for (int i = 0; i < n; i++) {
+            int j = (i + 1) % n;
+            double x0 = pts_xy[(s0 + i) * 2 + 0] * ssf;
+            double y0 = pts_xy[(s0 + i) * 2 + 1] * ssf;
+            double x1 = pts_xy[(s0 + j) * 2 + 0] * ssf;
+            double y1 = pts_xy[(s0 + j) * 2 + 1] * ssf;
+            if (!isfinite(x0) || !isfinite(y0) || !isfinite(x1) || !isfinite(y1) || y0 == y1) continue;
+            if (y0 > y1) {
+                double tx = x0; x0 = x1; x1 = tx;
+                double ty = y0; y0 = y1; y1 = ty;
+            }
+            int ys0 = (int)ceil(y0 - 0.5);
+            if (ys0 < 0) ys0 = 0;
+            int ys1 = (int)ceil(y1 - 0.5) - 1;
+            if (ys1 >= Hs) ys1 = Hs - 1;
+            if (ys0 > ys1) continue;
+            edges[ne].x0 = x0;
+            edges[ne].y0 = y0;
+            edges[ne].inv_m = (x1 - x0) / (y1 - y0);
+            edges[ne].ys0 = ys0;
+            edges[ne].ys1 = ys1;
+            ne++;
+            if (ys0 < y_lo) y_lo = ys0;
+            if (ys1 > y_hi) y_hi = ys1;
+            for (int sy = ys0; sy <= ys1; sy++) row_cnt[sy]++;
+            total_refs += (size_t)(ys1 - ys0 + 1);
+        }
+    }
+    if (ne == 0 || y_lo > y_hi || total_refs == 0 || total_refs > (size_t)268435456u) {
+        free(edges); free(row_cnt); return;
+    }
+
+    size_t *row_off = (size_t *)malloc((size_t)(Hs + 1) * sizeof(size_t));
+    size_t *row_cur = (size_t *)malloc((size_t)Hs * sizeof(size_t));
+    int32_t *row_eidx = (int32_t *)malloc(total_refs * sizeof(int32_t));
+    double *xs = (double *)malloc((size_t)ne * sizeof(double));
+    if (!row_off || !row_cur || !row_eidx || !xs) {
+        free(edges); free(row_cnt); free(row_off); free(row_cur); free(row_eidx); free(xs);
+        return;
+    }
+    size_t acc = 0;
+    for (int sy = 0; sy < Hs; sy++) {
+        row_off[sy] = acc;
+        row_cur[sy] = acc;
+        acc += (size_t)row_cnt[sy];
+    }
+    row_off[Hs] = acc;
+    for (int ei = 0; ei < ne; ei++) {
+        for (int sy = edges[ei].ys0; sy <= edges[ei].ys1; sy++) {
+            row_eidx[row_cur[sy]++] = ei;
+        }
+    }
+
+    if (overwrite) {
+        for (int y = y_lo; y <= y_hi; y++) {
+            size_t s0 = row_off[y], s1 = row_off[y + 1];
+            int cnt = (int)(s1 - s0);
+            if (cnt < 2) continue;
+            double yf = (double)y + 0.5;
+            for (int k = 0; k < cnt; k++) {
+                const CfScanEdge *e = &edges[row_eidx[s0 + (size_t)k]];
+                xs[k] = e->x0 + (yf - e->y0) * e->inv_m;
+            }
+            cf_sort_doubles(xs, cnt);
+            size_t row = (size_t)y * (size_t)W;
+            for (int k = 0; k + 1 < cnt; k += 2) {
+                int xa = (int)ceil(xs[k] - 0.5);
+                if (xa < 0) xa = 0;
+                int xb = (int)ceil(xs[k + 1] - 0.5) - 1;
+                if (xb >= W) xb = W - 1;
+                for (int x = xa; x <= xb; x++) {
+                    size_t off = (row + (size_t)x) * 4;
+                    buf[off + 0] = r; buf[off + 1] = g; buf[off + 2] = b; buf[off + 3] = a;
+                }
+            }
+        }
+    } else {
+        int py_lo = y_lo / ss;
+        int py_hi = y_hi / ss;
+        int ph = py_hi - py_lo + 1;
+        uint8_t *cov = (uint8_t *)calloc((size_t)ph * (size_t)W, 1);
+        if (cov) {
+            for (int sy = y_lo; sy <= y_hi; sy++) {
+                size_t s0 = row_off[sy], s1 = row_off[sy + 1];
+                int cnt = (int)(s1 - s0);
+                if (cnt < 2) continue;
+                double yf = (double)sy + 0.5;
+                for (int k = 0; k < cnt; k++) {
+                    const CfScanEdge *e = &edges[row_eidx[s0 + (size_t)k]];
+                    xs[k] = e->x0 + (yf - e->y0) * e->inv_m;
+                }
+                cf_sort_doubles(xs, cnt);
+                uint8_t *crow = cov + (size_t)((sy / ss) - py_lo) * (size_t)W;
+                for (int k = 0; k + 1 < cnt; k += 2) {
+                    int xa = (int)ceil(xs[k] - 0.5);
+                    if (xa < 0) xa = 0;
+                    int xb = (int)ceil(xs[k + 1] - 0.5) - 1;
+                    if (xb >= Ws) xb = Ws - 1;
+                    if (xa > xb) continue;
+                    if (ss == 2) {
+                        if (xa & 1) { crow[xa >> 1] += 1; xa++; }
+                        if (xa <= xb && ((xb & 1) == 0)) { crow[xb >> 1] += 1; xb--; }
+                        if (xa <= xb) {
+                            int px0 = xa >> 1;
+                            int px1 = (xb >> 1) + 1;
+                            for (int px = px0; px < px1; px++) crow[px] += 2;
+                        }
+                    } else {
+                        int pa = xa / 3;
+                        int pb = xb / 3;
+                        if (pa == pb) {
+                            crow[pa] += (uint8_t)(xb - xa + 1);
+                        } else {
+                            crow[pa] += (uint8_t)(3 - (xa % 3));
+                            crow[pb] += (uint8_t)((xb % 3) + 1);
+                            for (int px = pa + 1; px < pb; px++) crow[px] += 3;
+                        }
+                    }
+                }
+            }
+            for (int ly = 0; ly < ph; ly++) {
+                const uint8_t *crow = cov + (size_t)ly * (size_t)W;
+                size_t row = (size_t)(py_lo + ly) * (size_t)W;
+                for (int x = 0; x < W; x++) {
+                    uint8_t c = crow[x];
+                    if (c) {
+                        int aa = (ss == 2) ? (((int)a * (int)c + 2) >> 2) : (((int)a * (int)c + 4) / 9);
+                        cf_blend_pixel_over_host(buf, (row + (size_t)x) * 4, r, g, b, aa, dark_dom);
+                    }
+                }
+            }
+            free(cov);
+        }
+    }
+
+    free(edges); free(row_cnt); free(row_off); free(row_cur); free(row_eidx); free(xs);
+}
+
+static int cf_trace_submask_loops_core(
+    const uint8_t *submask,
+    int bw,
+    int bh,
+    int bx0,
+    int by0,
+    int32_t *out_xy,
+    int max_pts,
+    int32_t *out_loop_offsets,
+    int max_loops,
+    int *out_n_loops
+) {
+    *out_n_loops = 0;
+    if (bw <= 0 || bh <= 0) return 0;
+    int gw = bw + 1;
+    int gh = bh + 1;
+    uint8_t *out_dir = (uint8_t *)calloc((size_t)gw * (size_t)gh, 1);
+    if (!out_dir) return INT32_MIN;
+
+    /* Bit 0: E (+1,0), Bit 1: S (0,+1), Bit 2: W (-1,0), Bit 3: N (0,-1) */
+    for (int y = 0; y < bh; y++) {
+        const uint8_t *m = submask + (size_t)y * (size_t)bw;
+        const uint8_t *mu = (y > 0) ? (m - bw) : NULL;
+        const uint8_t *md = (y + 1 < bh) ? (m + bw) : NULL;
+        uint8_t *drow = out_dir + (size_t)y * (size_t)gw;
+        uint8_t *dnrow = drow + gw;
+        for (int x = 0; x < bw; x++) {
+            if (!m[x]) continue;
+            if (!mu || !mu[x]) drow[x] |= 1u;                 /* (x,y) -> (x+1,y) E */
+            if (x + 1 == bw || !m[x + 1]) drow[x + 1] |= 2u;  /* (x+1,y) -> (x+1,y+1) S */
+            if (!md || !md[x]) dnrow[x + 1] |= 4u;            /* (x+1,y+1) -> (x,y+1) W */
+            if (x == 0 || !m[x - 1]) dnrow[x] |= 8u;          /* (x,y+1) -> (x,y) N */
+        }
+    }
+
+    static const int dx4[4] = {1, 0, -1, 0};
+    static const int dy4[4] = {0, 1, 0, -1};
+    int n_pts = 0;
+    int n_loops = 0;
+    int overflow = 0;
+    int max_guard = gw * gh * 4;
+
+    if (max_loops > 0) out_loop_offsets[0] = 0;
+    for (int sy = 0; sy < gh; sy++) {
+        for (int sx = 0; sx < gw; sx++) {
+            while (out_dir[(size_t)sy * gw + sx] != 0) {
+                uint8_t bits = out_dir[(size_t)sy * gw + sx];
+                int dir = 0;
+                while (((bits >> dir) & 1u) == 0u) dir++;
+                out_dir[(size_t)sy * gw + sx] &= (uint8_t)~(1u << dir);
+
+                int lp_start = n_pts;
+                if (n_pts < max_pts) {
+                    out_xy[(size_t)n_pts * 2 + 0] = sx + bx0;
+                    out_xy[(size_t)n_pts * 2 + 1] = sy + by0;
+                } else {
+                    overflow = 1;
+                }
+                n_pts++;
+
+                int cx = sx + dx4[dir];
+                int cy = sy + dy4[dir];
+                int prev_dir = dir;
+                int guard = 0;
+                while ((cx != sx || cy != sy) && guard < max_guard) {
+                    guard++;
+                    if (n_pts < max_pts) {
+                        out_xy[(size_t)n_pts * 2 + 0] = cx + bx0;
+                        out_xy[(size_t)n_pts * 2 + 1] = cy + by0;
+                    } else {
+                        overflow = 1;
+                    }
+                    n_pts++;
+
+                    uint8_t cb = out_dir[(size_t)cy * gw + cx];
+                    if (cb == 0) break;
+                    int ndir = 0;
+                    if ((cb & (cb - 1u)) == 0u) {
+                        while (((cb >> ndir) & 1u) == 0u) ndir++;
+                    } else {
+                        int rdir = (prev_dir + 1) & 3;
+                        if (cb & (1u << rdir)) {
+                            ndir = rdir;
+                        } else {
+                            while (((cb >> ndir) & 1u) == 0u) ndir++;
+                        }
+                    }
+                    out_dir[(size_t)cy * gw + cx] &= (uint8_t)~(1u << ndir);
+                    cx += dx4[ndir];
+                    cy += dy4[ndir];
+                    prev_dir = ndir;
+                }
+
+                if (n_pts - lp_start >= 3) {
+                    n_loops++;
+                    if (n_loops < max_loops) {
+                        out_loop_offsets[n_loops] = n_pts;
+                    } else {
+                        overflow = 1;
+                    }
+                } else {
+                    n_pts = lp_start;
+                }
+            }
+        }
+    }
+
+    free(out_dir);
+    *out_n_loops = n_loops;
+    return overflow ? -n_pts : n_pts;
+}
+
+int cf_trace_region_loops_bbox(
+    const int32_t *region_map,
+    const uint8_t *ink_alpha,
+    const uint8_t *kage_map,
+    int W,
+    int H,
+    int32_t rid,
+    int x0,
+    int y0,
+    int x1,
+    int y1,
+    int do_tuck,
+    int32_t *out_xy,
+    int max_pts,
+    int32_t *out_loop_offsets,
+    int max_loops,
+    int *out_n_loops
+) {
+    if (!region_map || !out_xy || !out_loop_offsets || !out_n_loops || !cf_dims_ok(W, H)) {
+        if (out_n_loops) *out_n_loops = 0;
+        return 0;
+    }
+    int has_ink = (do_tuck && ink_alpha != NULL) ? 1 : 0;
+    int has_kage = (do_tuck && kage_map != NULL) ? 1 : 0;
+    int pad = (has_ink || has_kage) ? 1 : 0;
+    int bx0 = x0 - pad; if (bx0 < 0) bx0 = 0;
+    int by0 = y0 - pad; if (by0 < 0) by0 = 0;
+    int bx1 = x1 + pad; if (bx1 >= W) bx1 = W - 1;
+    int by1 = y1 + pad; if (by1 >= H) by1 = H - 1;
+    if (bx0 > bx1 || by0 > by1) { *out_n_loops = 0; return 0; }
+
+    int bw = bx1 - bx0 + 1;
+    int bh = by1 - by0 + 1;
+    size_t bN = (size_t)bw * (size_t)bh;
+    uint8_t *submask = (uint8_t *)calloc(bN, 1);
+    if (!submask) { *out_n_loops = 0; return INT32_MIN; }
+
+    int cnt = 0;
+    for (int ly = 0; ly < bh; ly++) {
+        const int32_t *rrow = region_map + (size_t)(by0 + ly) * (size_t)W + bx0;
+        uint8_t *mrow = submask + (size_t)ly * (size_t)bw;
+        for (int lx = 0; lx < bw; lx++) {
+            if (rrow[lx] == rid) {
+                mrow[lx] = 1u;
+                cnt++;
+            }
+        }
+    }
+    if (cnt == 0) {
+        free(submask);
+        *out_n_loops = 0;
+        return 0;
+    }
+
+    if (has_ink || has_kage) {
+        uint8_t *tuck = (uint8_t *)calloc(bN, 1);
+        if (tuck) {
+            static const int d8x[8] = {1, -1, 0, 0, 1, 1, -1, -1};
+            static const int d8y[8] = {0, 0, 1, -1, 1, -1, 1, -1};
+            for (int ly = 0; ly < bh; ly++) {
+                const uint8_t *mrow = submask + (size_t)ly * (size_t)bw;
+                for (int lx = 0; lx < bw; lx++) {
+                    if (!mrow[lx]) continue;
+                    int gx = bx0 + lx;
+                    int gy = by0 + ly;
+                    for (int k = 0; k < 8; k++) {
+                        int nlx = lx + d8x[k], nly = ly + d8y[k];
+                        if (nlx < 0 || nlx >= bw || nly < 0 || nly >= bh) continue;
+                        size_t lni = (size_t)nly * (size_t)bw + (size_t)nlx;
+                        if (submask[lni] || tuck[lni]) continue;
+                        size_t gni = (size_t)(gy + d8y[k]) * (size_t)W + (size_t)(gx + d8x[k]);
+                        if (has_ink && ink_alpha[gni] >= 32) {
+                            tuck[lni] = 1u;
+                        } else if (has_kage && kage_map[gni] > 0 && k < 4) {
+                            tuck[lni] = 1u;
+                        }
+                    }
+                }
+            }
+            for (size_t i = 0; i < bN; i++) {
+                if (tuck[i]) submask[i] = 1u;
+            }
+            free(tuck);
+        }
+    }
+
+    int ret = cf_trace_submask_loops_core(
+        submask, bw, bh, bx0, by0, out_xy, max_pts, out_loop_offsets, max_loops, out_n_loops
+    );
+    free(submask);
+    return ret;
+}
+
+int cf_trace_mask_loops_bbox(
+    const uint8_t *mask,
+    int W,
+    int H,
+    int32_t *out_xy,
+    int max_pts,
+    int32_t *out_loop_offsets,
+    int max_loops,
+    int *out_n_loops
+) {
+    if (!mask || !out_xy || !out_loop_offsets || !out_n_loops || !cf_dims_ok(W, H)) {
+        if (out_n_loops) *out_n_loops = 0;
+        return 0;
+    }
+    int x0 = W, y0 = H, x1 = -1, y1 = -1;
+    for (int y = 0; y < H; y++) {
+        const uint8_t *row = mask + (size_t)y * (size_t)W;
+        for (int x = 0; x < W; x++) {
+            if (row[x]) {
+                if (x < x0) x0 = x;
+                if (x > x1) x1 = x;
+                if (y < y0) y0 = y;
+                if (y > y1) y1 = y;
+            }
+        }
+    }
+    if (x1 < x0 || y1 < y0) { *out_n_loops = 0; return 0; }
+    int bw = x1 - x0 + 1;
+    int bh = y1 - y0 + 1;
+    uint8_t *submask = (uint8_t *)malloc((size_t)bw * (size_t)bh);
+    if (!submask) { *out_n_loops = 0; return INT32_MIN; }
+    for (int ly = 0; ly < bh; ly++) {
+        memcpy(submask + (size_t)ly * (size_t)bw, mask + (size_t)(y0 + ly) * (size_t)W + x0, (size_t)bw);
+    }
+    int ret = cf_trace_submask_loops_core(
+        submask, bw, bh, x0, y0, out_xy, max_pts, out_loop_offsets, max_loops, out_n_loops
+    );
+    free(submask);
+    return ret;
+}
+
+static inline double cf_orient2d_d(double ax, double ay, double bx, double by, double cx, double cy) {
+    return (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+}
+
+static inline int cf_on_seg_d(double ax, double ay, double bx, double by, double px, double py) {
+    double minx = ax < bx ? ax : bx, maxx = ax > bx ? ax : bx;
+    double miny = ay < by ? ay : by, maxy = ay > by ? ay : by;
+    return (minx - 1e-9 <= px && px <= maxx + 1e-9 && miny - 1e-9 <= py && py <= maxy + 1e-9);
+}
+
+static inline int cf_segs_intersect_d(
+    double ax, double ay, double bx, double by, double cx, double cy, double dx, double dy
+) {
+    const double eps = 1e-9;
+    if ((fabs(ax - cx) < eps && fabs(ay - cy) < eps) ||
+        (fabs(ax - dx) < eps && fabs(ay - dy) < eps) ||
+        (fabs(bx - cx) < eps && fabs(by - cy) < eps) ||
+        (fabs(bx - dx) < eps && fabs(by - dy) < eps)) {
+        return 0;
+    }
+    double o1 = cf_orient2d_d(ax, ay, bx, by, cx, cy);
+    double o2 = cf_orient2d_d(ax, ay, bx, by, dx, dy);
+    double o3 = cf_orient2d_d(cx, cy, dx, dy, ax, ay);
+    double o4 = cf_orient2d_d(cx, cy, dx, dy, bx, by);
+    if (((o1 > eps && o2 < -eps) || (o1 < -eps && o2 > eps)) &&
+        ((o3 > eps && o4 < -eps) || (o3 < -eps && o4 > eps))) {
+        return 1;
+    }
+    if (fabs(o1) <= eps && cf_on_seg_d(ax, ay, bx, by, cx, cy)) return 1;
+    if (fabs(o2) <= eps && cf_on_seg_d(ax, ay, bx, by, dx, dy)) return 1;
+    if (fabs(o3) <= eps && cf_on_seg_d(cx, cy, dx, dy, ax, ay)) return 1;
+    if (fabs(o4) <= eps && cf_on_seg_d(cx, cy, dx, dy, bx, by)) return 1;
+    return 0;
+}
+
+int cf_loop_has_self_intersection(const double *pts_xy, int n) {
+    if (!pts_xy || n < 4) return 0;
+    double *bb = (double *)malloc((size_t)n * 4 * sizeof(double));
+    if (!bb) return -1;
+    for (int i = 0; i < n; i++) {
+        int j = (i + 1) % n;
+        double ax = pts_xy[i * 2 + 0], ay = pts_xy[i * 2 + 1];
+        double bx = pts_xy[j * 2 + 0], by = pts_xy[j * 2 + 1];
+        bb[i * 4 + 0] = ax < bx ? ax : bx;
+        bb[i * 4 + 1] = ay < by ? ay : by;
+        bb[i * 4 + 2] = ax > bx ? ax : bx;
+        bb[i * 4 + 3] = ay > by ? ay : by;
+    }
+    int found = 0;
+    for (int i = 0; i < n && !found; i++) {
+        double ax0 = bb[i * 4 + 0], ay0 = bb[i * 4 + 1], ax1 = bb[i * 4 + 2], ay1 = bb[i * 4 + 3];
+        int i1 = (i + 1) % n;
+        double ax = pts_xy[i * 2 + 0], ay = pts_xy[i * 2 + 1];
+        double bx = pts_xy[i1 * 2 + 0], by = pts_xy[i1 * 2 + 1];
+        int j_end = (i == 0) ? (n - 1) : n;
+        for (int j = i + 2; j < j_end; j++) {
+            if (ax1 < bb[j * 4 + 0] || bb[j * 4 + 2] < ax0 || ay1 < bb[j * 4 + 1] || bb[j * 4 + 3] < ay0) {
+                continue;
+            }
+            int j1 = (j + 1) % n;
+            if (cf_segs_intersect_d(
+                    ax, ay, bx, by,
+                    pts_xy[j * 2 + 0], pts_xy[j * 2 + 1],
+                    pts_xy[j1 * 2 + 0], pts_xy[j1 * 2 + 1])) {
+                found = 1;
+                break;
+            }
+        }
+    }
+    free(bb);
+    return found;
+}
+#endif /* !__wasm__ */

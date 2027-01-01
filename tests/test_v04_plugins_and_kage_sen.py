@@ -1229,3 +1229,130 @@ def test_v04_native_acceptance_check_barriers_and_five_way_parity():
     c_em_st = st_mod.analyze_shot_rgba([e0.tobytes(), e1.tobytes(), e2.tobytes()], 120, 120, max_gap_px=4, absorb_kage_sen=False, backend="c99")
     r_em_st = st_mod.propagate_labels(c_em_st, {0: {r_b0: 1, r_b1: 2, r_b2: 3, r_emp0: 0}, 1: {r_up1: 4, r_mid1: 4}})
     assert r_em_st.region_labels[2][r_emp2] == 0 and res_em.flagged_regions(0.65) == r_em_st.flagged_regions(0.65)
+
+
+def test_host_c99_helpers_bit_exact_parity():
+    """Verify 0-byte-diff parity between host-only C99 helpers (#ifndef __wasm__) and pure-Python fallbacks."""
+    from cel_fill import standalone as st_mod
+
+    if st_mod._try_load_c_accel() is None:
+        pytest.skip("C99 compiler not available")
+
+    W, H = 96, 80
+    # 1. BGRA/RGBA conversions & barrier mask
+    raw_bgra = bytearray(W * H * 4)
+    for i in range(W * H):
+        o = i * 4
+        raw_bgra[o] = (i * 17) & 255
+        raw_bgra[o + 1] = (i * 31) & 255
+        raw_bgra[o + 2] = (i * 47) & 255
+        raw_bgra[o + 3] = (i * 53) & 255
+    assert st_mod.bgra_to_rgba(raw_bgra, backend="c99") == st_mod.bgra_to_rgba(raw_bgra, backend="python")
+    rgba_buf = st_mod.bgra_to_rgba(raw_bgra, backend="c99")
+    assert st_mod.rgba_to_gray_over_white(rgba_buf, W, H, backend="c99") == st_mod.rgba_to_gray_over_white(rgba_buf, W, H, backend="python")
+    assert st_mod.bgra_to_barrier_mask(raw_bgra, W, H, 32, backend="c99") == st_mod.bgra_to_barrier_mask(raw_bgra, W, H, 32, backend="python")
+
+    # 2. Full kage-sen + multi-frame relock + seed extraction + BGRA renderers C99 vs Python
+    frames_bgra = []
+    for t in range(3):
+        buf = bytearray([255] * (W * H * 4))
+        ox = t * 4
+        for y in range(10, 68):
+            for x in range(12 + ox, 76 + ox):
+                o = (y * W + x) * 4
+                if y <= 12 or y >= 65 or x <= 14 + ox or x >= 73 + ox:
+                    buf[o:o+4] = bytes((14, 14, 16, 255))
+                elif 13 <= y <= 64 and 44 + ox <= x <= 46 + ox:
+                    buf[o:o+4] = bytes((255, 20, 0, 255))  # blue kage-sen in BGRA
+                elif 13 <= y <= 64 and 26 + ox <= x <= 28 + ox:
+                    buf[o:o+4] = bytes((0, 20, 255, 255))  # red kage-sen in BGRA
+        frames_bgra.append(bytes(buf))
+    seed0 = bytearray(W * H * 4)
+    for y in range(28, 46):
+        for x in range(32, 40):
+            o = (y * W + x) * 4
+            seed0[o:o+4] = bytes((100, 180, 240, 255))
+    c_c = st_mod.analyze_shot_bgra(frames_bgra, W, H, max_gap_px=4, absorb_kage_sen=True, backend="c99")
+    c_p = st_mod.analyze_shot_bgra(frames_bgra, W, H, max_gap_px=4, absorb_kage_sen=True, backend="python")
+    for t in range(3):
+        assert c_c.frames[t].region_map == c_p.frames[t].region_map
+        assert c_c.frames[t].open_areas == c_p.frames[t].open_areas
+        assert c_c.frames[t].kage_border_channels == c_p.frames[t].kage_border_channels
+        assert c_c.obj_relock_geom[t] == c_p.obj_relock_geom[t]
+
+    pm_c, sw_c = {}, []
+    pm_p, sw_p = {}, []
+    ed_c = st_mod.extract_seeds_from_bgra(c_c.frames[0], bytes(seed0), pm_c, sw_c, backend="c99")
+    ed_p = st_mod.extract_seeds_from_bgra(c_p.frames[0], bytes(seed0), pm_p, sw_p, backend="python")
+    assert ed_c == ed_p and sw_c == sw_p
+    ed_c, sw_c = st_mod.auto_seed_kage_regions(c_c.frames[0], ed_c, sw_c)
+    ed_p, sw_p = st_mod.auto_seed_kage_regions(c_p.frames[0], ed_p, sw_p)
+    r_c = st_mod.propagate_labels(c_c, {0: ed_c})
+    r_p = st_mod.propagate_labels(c_p, {0: ed_p})
+    for t in range(3):
+        lbl_c = r_c.render_frame(t, backend="c99")
+        lbl_p = r_p.render_frame(t, backend="python")
+        assert lbl_c == lbl_p
+        fb_c = st_mod.render_flat_bgra_from_regions(c_c.frames[t].region_map, r_c.region_labels[t], sw_c, backend="c99")
+        fb_p = st_mod.render_flat_bgra(lbl_p, sw_p, backend="python")
+        assert fb_c == fb_p
+        assert st_mod.render_flat_bgra(lbl_c, sw_c, backend="c99") == fb_p
+        assert st_mod.render_clean_ink_bgra(c_c.frames[t].ink_alpha, backend="c99") == st_mod.render_clean_ink_bgra(c_p.frames[t].ink_alpha, backend="python")
+        sh = st_mod.compute_cel_shadow(lbl_c, W, H, backend="c99")
+        assert st_mod.render_shadow_bgra(sh, "#584c7a", backend="c99") == st_mod.render_shadow_bgra(sh, "#584c7a", backend="python")
+
+    # 3. Blender GPv3 C99 rasterizers, bbox loop tracers, and self-intersection parity
+    b1, b2 = bytearray([255] * (W * H * 4)), bytearray([255] * (W * H * 4))
+    poly = [(15.2, 14.8), (78.6, 18.3), (72.1, 64.9), (18.4, 59.7)]
+    hole = [(32.5, 28.0), (54.0, 28.0), (54.0, 48.0), (32.5, 48.0)]
+    gp_pipeline._fill_compound_polygons_rgba(b1, W, H, [poly, hole], (16, 18, 22, 255), overwrite=False, backend="c99")
+    gp_pipeline._fill_compound_polygons_rgba(b2, W, H, [poly, hole], (16, 18, 22, 255), overwrite=False, backend="python")
+    assert b1 == b2
+    gp_pipeline._fill_compound_polygons_rgba(b1, W, H, [poly, hole], (200, 80, 40, 255), overwrite=True, backend="c99")
+    gp_pipeline._fill_compound_polygons_rgba(b2, W, H, [poly, hole], (200, 80, 40, 255), overwrite=True, backend="python")
+    assert b1 == b2
+    gp_pipeline._draw_polyline_rgba(b1, W, H, poly, [1.8, 2.2, 1.5, 2.0], (14, 14, 16, 255), cyclic=True, backend="c99")
+    gp_pipeline._draw_polyline_rgba(b2, W, H, poly, [1.8, 2.2, 1.5, 2.0], (14, 14, 16, 255), cyclic=True, backend="python")
+    assert b1 == b2
+
+    bow_tie = [(0.0, 0.0), (10.0, 10.0), (10.0, 0.0), (0.0, 10.0)]
+    clean_sq = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)]
+    assert gp_pipeline._loop_has_self_intersection(bow_tie, backend="c99") is True
+    assert gp_pipeline._loop_has_self_intersection(bow_tie, backend="python") is True
+    assert gp_pipeline._loop_has_self_intersection(clean_sq, backend="c99") is False
+    assert gp_pipeline._loop_has_self_intersection(clean_sq, backend="python") is False
+
+    # Trace crack loops C99 vs Python: exact same area set
+    rm0 = c_c.frames[0].region_map
+    lib = st_mod._try_load_c_accel()
+    for rid in range(1, c_c.frames[0].n_regions):
+        lc = gp_pipeline._trace_region_loops_c99(lib, rm0, c_c.frames[0].ink_alpha, c_c.frames[0].kage_map, W, H, rid, c_c.frames[0].regions[rid].bbox, True)
+        # Compare against mask-based C99 and Python loop areas
+        lc_no_tuck = gp_pipeline._trace_region_loops_c99(lib, rm0, None, None, W, H, rid, c_c.frames[0].regions[rid].bbox, False)
+        fmask = bytearray(1 if rm0[i] == rid else 0 for i in range(W * H))
+        lp_no_tuck = gp_pipeline._trace_mask_loops(fmask, W, H, backend="python")
+        assert sorted(gp_pipeline._signed_area_2d(l) for l in lc_no_tuck) == sorted(gp_pipeline._signed_area_2d(l) for l in lp_no_tuck)
+        assert len(lc) >= 1
+
+    # 4. Krita _read_node_bgra_at static vs animated pixelDataAtTime safety regression
+    from krita_cel_fill import extension as krita_ext
+
+    class _MockDoc:
+        def __init__(self): self.t = 0; self.switches = 0
+        def setCurrentTime(self, t: int): self.t = t; self.switches += 1
+        def waitForDone(self): pass
+
+    class _MockNode:
+        def __init__(self, animated: bool, data: bytes):
+            self._anim = animated
+            self._data = data
+        def animated(self) -> bool: return self._anim
+        def pixelDataAtTime(self, _x, _y, _w, _h, _t) -> bytes:
+            return self._data if self._anim else b""
+        def pixelData(self, _x, _y, _w, _h) -> bytes: return self._data
+
+    md = _MockDoc()
+    sample = bytes([1, 2, 3, 255] * (4 * 4))
+    assert krita_ext._read_node_bgra_at(md, _MockNode(True, sample), 4, 4, 3) == sample
+    assert krita_ext._read_node_bgra_at(md, _MockNode(False, sample), 4, 4, 3) == sample
+    assert md.switches == 0, "Neither animated pixelDataAtTime nor static pixelData should trigger setCurrentTime!"

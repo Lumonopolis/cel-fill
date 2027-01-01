@@ -1290,9 +1290,7 @@ function syncShot(filenames = null) {
   }
   els.artCredit.hidden = !demo?.creditShort || !isSafeHttpUrl(demo.sourceUrl);
   if (!els.artCredit.hidden) {
-    const by = document.createElement("span");
-    by.textContent = " · Morevna Project";
-    els.artCredit.replaceChildren("Ochy-Bala", by, " · CC-BY 4.0");
+    els.artCredit.textContent = demo.creditShort;
     els.artCredit.href = demo.sourceUrl;
     els.artCredit.title = demo.credit || demo.creditShort;
   }
@@ -1358,13 +1356,15 @@ async function loadUploadedFiles(fileList) {
     if (token !== state.loadToken) return;
 
     const nextBarriers = new Map();
-    const analyzed = await runAnalyzeOnData(grays, W, H, state.gapPx, nextBarriers);
+    const nextGapPx = state.activeDemo ? 8 : state.gapPx;
+    const analyzed = await runAnalyzeOnData(grays, W, H, nextGapPx, nextBarriers);
     if (token !== state.loadToken) return;
 
     // Atomic commit after off-thread analysis finishes
     state.shotToken++;
     setZoom(1);
     state.activeDemo = null;
+    state.gapPx = nextGapPx;
     state.shotName = sanitizeFilename(files[0].name.replace(/\.[^.]+$/, ""));
     state.width = W;
     state.height = H;
@@ -1384,6 +1384,7 @@ async function loadUploadedFiles(fileList) {
     state.lastAnalyzeMsPerFrame = analyzed.msPerFrame;
 
     syncShot(files.map(file => file.name));
+    syncGapUI();
     syncHistoryButtons();
     syncToolUI();
     renderPalette();

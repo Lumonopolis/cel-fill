@@ -3,6 +3,7 @@ from __future__ import annotations
 """Krita 5.2+/5.3+ Animation DockWidget for cel-fill (PyQt5 + PyQt6 compatible, zero pip)."""
 
 import gc
+import threading
 from typing import Any
 
 try:
@@ -60,6 +61,7 @@ from .extension import (
     KritaPropagationOptions,
     KritaShotSession,
     Swatch,
+    _st,
     ensure_helper_layer,
     jump_to_next_uncertain_frame,
     recolor_swatch_on_document,
@@ -221,6 +223,8 @@ class CelFillDocker(_KritaDockWidgetBase):
 
         self.setWidget(root)
         self._hook_lifecycle_cleanup()
+        if not _st._C_TRIED:
+            threading.Thread(target=_st._try_load_c_accel, daemon=True).start()
 
     def _hook_lifecycle_cleanup(self) -> None:
         if Krita is not None:

@@ -117,7 +117,9 @@ def propagate_krita_layers(
         ),
     )
     out_frames = [
-        _st.render_flat_bgra(session.result.render_frame(t), session.swatches)
+        _st.render_flat_bgra_from_regions(
+            session.cache.frames[t].region_map, session.result.region_labels[t], session.swatches, backend=backend
+        )
         for t in range(len(session.cache.frames))
     ]
     return out_frames, session.swatches
@@ -147,7 +149,7 @@ def run_krita_propagation(
         for t, bbuf in barrier_frames_bgra.items():
             if len(bbuf) != expected:
                 raise ValueError(f"Barrier frame {t} buffer size {len(bbuf)} != {expected}")
-            barriers[t] = _st.bgra_to_barrier_mask(bbuf, width, height)
+            barriers[t] = _st.bgra_to_barrier_mask(bbuf, width, height, backend=opts.backend)
 
     cache = _st.analyze_shot_bgra(
         line_frames_bgra,
@@ -170,7 +172,7 @@ def run_krita_propagation(
             continue
         if len(raw_seed) != expected:
             raise ValueError(f"Seed frame {t} buffer size {len(raw_seed)} != {expected}")
-        edits = _st.extract_seeds_from_bgra(cache.frames[t], raw_seed, palette_map, swatches)
+        edits = _st.extract_seeds_from_bgra(cache.frames[t], raw_seed, palette_map, swatches, backend=opts.backend)
         if edits:
             keyframe_edits[t] = edits
 
@@ -475,7 +477,26 @@ def _write_animated_frames(
                     "Ensure the canvas window is focused and the layer is visible and unlocked."
                 )
         target_node.setPixelData(buffers_bgra[offset], 0, 0, W, H)
-        doc.waitForDone()
+    doc.waitForDone()
+
+
+def _read_node_bgra_at(doc: Any, node: Any, W: int, H: int, frame_t: int) -> bytes:
+    """Read 8-bit BGRA frame pixels safely across animated and static Krita paint layers."""
+    expected = W * H * 4
+    anim_fn = getattr(node, "animated", None)
+    if callable(anim_fn):
+        if anim_fn():
+            pdt = getattr(node, "pixelDataAtTime", None)
+            if callable(pdt):
+                data = bytes(pdt(0, 0, W, H, frame_t))
+                if len(data) == expected:
+                    return data
+        else:
+            # Static non-animated paint layers return empty QByteArray from pixelDataAtTime() in Krita 5.3.
+            return bytes(node.pixelData(0, 0, W, H))
+    doc.setCurrentTime(frame_t)
+    doc.waitForDone()
+    return bytes(node.pixelData(0, 0, W, H))
 
 
 def run_on_document_session(
@@ -559,22 +580,20 @@ def run_on_document_session(
         held_barrier_offsets: set[int] = set()
         prev_t = start_f - 1
         for offset, frame_t in enumerate(frame_times):
-            doc.setCurrentTime(frame_t)
-            doc.waitForDone()
-            line_frames.append(bytes(line_node.pixelData(0, 0, W, H)))
+            line_frames.append(_read_node_bgra_at(doc, line_node, W, H, frame_t))
             has_seed_kf = offset == 0 or (
                 hasattr(seed_node, "hasKeyframeAtTime")
                 and any(seed_node.hasKeyframeAtTime(ft) for ft in range(prev_t + 1, frame_t + 1))
             )
             if has_seed_kf:
-                seed_frames[offset] = bytes(seed_node.pixelData(0, 0, W, H))
+                seed_frames[offset] = _read_node_bgra_at(doc, seed_node, W, H, frame_t)
             if barrier_node is not None:
                 has_explicit_bar_kf = offset == 0 or (
                     hasattr(barrier_node, "hasKeyframeAtTime")
                     and any(barrier_node.hasKeyframeAtTime(ft) for ft in range(prev_t + 1, frame_t + 1))
                 )
                 if has_explicit_bar_kf:
-                    bdata = bytes(barrier_node.pixelData(0, 0, W, H))
+                    bdata = _read_node_bgra_at(doc, barrier_node, W, H, frame_t)
                     if offset > 0 or any(bdata[3::4]):
                         barrier_frames[offset] = bdata
                 else:
@@ -593,7 +612,9 @@ def run_on_document_session(
         )
 
         flat_buffers = [
-            _st.render_flat_bgra(session.result.render_frame(t), session.swatches)
+            _st.render_flat_bgra_from_regions(
+                session.cache.frames[t].region_map, session.result.region_labels[t], session.swatches, backend=opts.backend
+            )
             for t in range(len(frame_times))
         ]
         out_node = _get_or_create_animated_layer(doc, parent, "Cel Fill Flats", line_node, above_ref=False)
@@ -609,7 +630,7 @@ def run_on_document_session(
             shadow_buffers = [
                 _st.render_shadow_bgra(
                     _st.compute_cel_shadow(
-                        session.result.render_frame(t),
+                        session.result.render_frame(t, backend=opts.backend),
                         W,
                         H,
                         light_x=lx,
@@ -618,6 +639,7 @@ def run_on_document_session(
                         backend=opts.backend,
                     ),
                     opts.shadow_tint_hex,
+                    backend=opts.backend,
                 )
                 for t in range(len(frame_times))
             ]
@@ -633,7 +655,7 @@ def run_on_document_session(
             _write_animated_frames(doc, shadow_node, frame_times, shadow_buffers, W, H, add_blank_frame_fn)
 
         if opts.absorb_kage_sen and opts.output_clean_line_art and session.kage_pixels_total > 0:
-            ink_buffers = [_st.render_clean_ink_bgra(f.ink_alpha) for f in session.cache.frames]
+            ink_buffers = [_st.render_clean_ink_bgra(f.ink_alpha, backend=opts.backend) for f in session.cache.frames]
             clean_node = _get_or_create_animated_layer(
                 doc, parent, "Cel Fill Clean Line Art", line_node, above_ref=True
             )
@@ -726,7 +748,9 @@ def recolor_swatch_on_document(
     orig_node = doc.activeNode() if hasattr(doc, "activeNode") else None
     try:
         flat_buffers = [
-            _st.render_flat_bgra(session.result.render_frame(t), session.swatches)
+            _st.render_flat_bgra_from_regions(
+                session.cache.frames[t].region_map, session.result.region_labels[t], session.swatches, backend=session.backend_used
+            )
             for t in range(len(session.frame_times))
         ]
         _write_animated_frames(

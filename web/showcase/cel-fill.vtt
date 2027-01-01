@@ -1,0 +1,19 @@
+WEBVTT
+
+00:00.000 --> 00:04.500
+Paint the first drawing in Krita to carry base colors across all 24 anime drawings (14.5 s compute wait trimmed).
+
+00:04.500 --> 00:08.500
+Red highlight and blue-green shadow guide lines absorb into clean two-tone cel shading.
+
+00:08.500 --> 00:13.000
+Check flags a stray hair edge on frame 7; after seven cleanup keys, one swatch edit recolors the vest across all 24 frames.
+
+00:13.000 --> 00:17.500
+Browser WASM benchmark on 24 1080p frames: 15.1 ms/frame vs 111.6 ms previously (7.4x faster), 0.79 ms median ripple.
+
+00:17.500 --> 00:22.000
+Blender 5.2 Grease Pencil converts 24 keys to vector fills across the shot (119.1 s compute wait trimmed; with a dedicated lash ink layer).
+
+00:22.000 --> 00:26.500
+cel-fill — zero-ML flatting and cel shadows for 2D animation.

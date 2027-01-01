@@ -7,6 +7,7 @@ Zero pip dependencies: uses Blender's built-in Python + bundled _engine/standalo
 """
 
 from array import array
+import ctypes
 from dataclasses import dataclass, field
 import math
 from typing import Any
@@ -158,9 +159,29 @@ def _draw_polyline_rgba(
     radii_px: list[float],
     rgba: tuple[int, int, int, int],
     cyclic: bool = False,
+    *,
+    backend: str = "auto",
 ) -> None:
     n = len(pts_px)
     if n == 0 or rgba[3] <= 0:
+        return
+    lib = None if backend == "python" else _st._try_load_c_accel()
+    if lib is not None:
+        xy = array("d")
+        for x, y in pts_px:
+            xy.append(float(x))
+            xy.append(float(y))
+        if radii_px and len(radii_px) >= n:
+            rads = array("d", (float(radii_px[i]) for i in range(n)))
+        elif radii_px:
+            last_r = float(radii_px[-1])
+            rads = array("d", (float(radii_px[i]) if i < len(radii_px) else last_r for i in range(n)))
+        else:
+            rads = array("d", [1.5]) * n
+        lib.cf_raster_polyline_rgba(
+            _st._u8_ptr(buf), W, H, _st._f64_ptr(xy), _st._f64_ptr(rads), n,
+            rgba[0], rgba[1], rgba[2], rgba[3], 1 if cyclic else 0,
+        )
         return
     if n == 1:
         rad = max(1, int(round(radii_px[0] if radii_px else 1.5)))
@@ -190,6 +211,7 @@ def _fill_compound_polygons_rgba(
     rgba: tuple[int, int, int, int],
     *,
     overwrite: bool = True,
+    backend: str = "auto",
 ) -> None:
     """Fast scanline-bucketed even-odd compound polygon fill (2x2/3x3 AA for ink, 1x exact for seeds)."""
     r, g, b, a = rgba
@@ -197,6 +219,20 @@ def _fill_compound_polygons_rgba(
         return
     valid = [p for p in polys_px if len(p) >= 3]
     if not valid:
+        return
+    lib = None if backend == "python" else _st._try_load_c_accel()
+    if lib is not None:
+        xy = array("d")
+        offs = array("i", [0])
+        for pts_px in valid:
+            for x, y in pts_px:
+                xy.append(float(x))
+                xy.append(float(y))
+            offs.append(len(xy) >> 1)
+        lib.cf_raster_compound_polys_rgba(
+            _st._u8_ptr(buf), W, H, _st._f64_ptr(xy), _st._i32_ptr(offs), len(valid),
+            r, g, b, a, 1 if overwrite else 0,
+        )
         return
     dark_dom = r < 64 and g < 64 and b < 64
 
@@ -349,10 +385,11 @@ def _fill_compound_polygons_rgba(
 
 
 def _fill_polygon_rgba(
-    buf: bytearray, W: int, H: int, pts_px: list[tuple[float, float]], rgba: tuple[int, int, int, int]
+    buf: bytearray, W: int, H: int, pts_px: list[tuple[float, float]], rgba: tuple[int, int, int, int],
+    *, backend: str = "auto",
 ) -> None:
     """Scanline even-odd polygon fill (used for filled GPv3 seed strokes)."""
-    _fill_compound_polygons_rgba(buf, W, H, [pts_px], rgba, overwrite=True)
+    _fill_compound_polygons_rgba(buf, W, H, [pts_px], rgba, overwrite=True, backend=backend)
 
 
 # ---------------------------------------------------------------------------
@@ -451,10 +488,79 @@ def _smooth_closed_loop(pts: list[tuple[float, float]]) -> list[tuple[float, flo
     return out
 
 
-def _trace_mask_loops(mask: bytearray, W: int, H: int) -> list[list[tuple[float, float]]]:
+def _unpack_c_loops(xy: array, offs: array, n_loops: int) -> list[list[tuple[float, float]]]:
+    loops: list[list[tuple[float, float]]] = []
+    for li in range(n_loops):
+        s0 = offs[li]
+        s1 = offs[li + 1]
+        if s1 - s0 >= 3:
+            loops.append([(float(xy[k * 2]), float(xy[k * 2 + 1])) for k in range(s0, s1)])
+    return loops
+
+
+def _trace_region_loops_c99(
+    lib: Any,
+    region_map: array,
+    ink_alpha: bytearray | None,
+    kage_map: bytearray | None,
+    W: int,
+    H: int,
+    rid: int,
+    bbox: tuple[int, int, int, int],
+    do_tuck: bool,
+) -> list[list[tuple[float, float]]] | None:
+    x0, y0, x1, y1 = bbox
+    if x1 < x0 or y1 < y0:
+        return []
+    u8_null = ctypes.POINTER(ctypes.c_uint8)()
+    ink_p = _st._u8_ptr(ink_alpha) if (do_tuck and ink_alpha is not None and len(ink_alpha) == W * H) else u8_null
+    kage_p = _st._u8_ptr(kage_map) if (do_tuck and kage_map is not None and len(kage_map) == W * H) else u8_null
+    bw = x1 - x0 + 3
+    bh = y1 - y0 + 3
+    cap_pts = max(1024, (bw + bh) * 6)
+    cap_loops = 256
+    rm_p = _st._i32_ptr(region_map)
+    while True:
+        xy = array("i", [0]) * (cap_pts * 2)
+        offs = array("i", [0]) * (cap_loops + 1)
+        nl = ctypes.c_int(0)
+        res = int(lib.cf_trace_region_loops_bbox(
+            rm_p, ink_p, kage_p, W, H, int(rid), int(x0), int(y0), int(x1), int(y1),
+            1 if do_tuck else 0, _st._i32_ptr(xy), cap_pts, _st._i32_ptr(offs), cap_loops + 1, ctypes.byref(nl),
+        ))
+        if res == -2147483648:
+            return None
+        if res >= 0:
+            return _unpack_c_loops(xy, offs, nl.value)
+        cap_pts = max(cap_pts * 2, (-res) + 64)
+        cap_loops = max(cap_loops * 2, nl.value + 64)
+
+
+def _trace_mask_loops(
+    mask: bytearray, W: int, H: int, *, backend: str = "auto"
+) -> list[list[tuple[float, float]]]:
     """Trace exact simple closed crack-boundary loops around foreground pixels (mask == 1).
     Outer boundaries have positive signed area (CW in image +y-down coords); holes have negative area.
     """
+    lib = None if backend == "python" else _st._try_load_c_accel()
+    if lib is not None and W > 0 and H > 0:
+        cap_pts = max(2048, (W + H) * 8)
+        cap_loops = 512
+        mp = _st._u8_ptr(mask)
+        while True:
+            xy = array("i", [0]) * (cap_pts * 2)
+            offs = array("i", [0]) * (cap_loops + 1)
+            nl = ctypes.c_int(0)
+            res = int(lib.cf_trace_mask_loops_bbox(
+                mp, W, H, _st._i32_ptr(xy), cap_pts, _st._i32_ptr(offs), cap_loops + 1, ctypes.byref(nl),
+            ))
+            if res == -2147483648:
+                break
+            if res >= 0:
+                return _unpack_c_loops(xy, offs, nl.value)
+            cap_pts = max(cap_pts * 2, (-res) + 64)
+            cap_loops = max(cap_loops * 2, nl.value + 64)
+
     adj: dict[tuple[int, int], list[tuple[int, int]]] = {}
 
     def _add(u: tuple[int, int], v: tuple[int, int]) -> None:
@@ -639,11 +745,20 @@ def _splice_holes_into_outer(
     return cur_outer
 
 
-def _loop_has_self_intersection(pts: list[tuple[float, float]]) -> bool:
+def _loop_has_self_intersection(pts: list[tuple[float, float]], *, backend: str = "auto") -> bool:
     """Fast bbox-pruned check ensuring simplified polygons never create bow-tie folds for GPv3 triangulation."""
     n = len(pts)
     if n < 4:
         return False
+    lib = None if backend == "python" else _st._try_load_c_accel()
+    if lib is not None:
+        xy = array("d")
+        for x, y in pts:
+            xy.append(float(x))
+            xy.append(float(y))
+        rc = int(lib.cf_loop_has_self_intersection(_st._f64_ptr(xy), n))
+        if rc >= 0:
+            return bool(rc)
     # Precompute edge bounding boxes for fast rejection
     bboxes = []
     for i in range(n):
@@ -669,37 +784,37 @@ def _loop_has_self_intersection(pts: list[tuple[float, float]]) -> bool:
     return False
 
 
-def _simplify_simple_loop(lp: list[tuple[float, float]], simplify_eps: float) -> list[tuple[float, float]]:
+def _simplify_simple_loop(
+    lp: list[tuple[float, float]], simplify_eps: float, *, backend: str = "auto"
+) -> list[tuple[float, float]]:
     """Simplify + smooth a closed crack-boundary loop while guaranteeing zero self-intersections."""
     rdp = _rdp_closed(lp, simplify_eps)
     cand = _smooth_closed_loop(rdp)
-    if not _loop_has_self_intersection(cand):
+    if not _loop_has_self_intersection(cand, backend=backend):
         return cand
-    if not _loop_has_self_intersection(rdp):
+    if not _loop_has_self_intersection(rdp, backend=backend):
         return rdp
     rdp_tight = _rdp_closed(lp, min(0.35, simplify_eps * 0.5))
-    if not _loop_has_self_intersection(rdp_tight):
+    if not _loop_has_self_intersection(rdp_tight, backend=backend):
         return rdp_tight
     return _collapse_collinear(lp)
 
 
-def _vectorize_mask_with_holes(
-    mask: bytearray,
-    W: int,
-    H: int,
+def _vectorize_loops_with_holes(
+    loops: list[list[tuple[float, float]]],
     *,
     simplify_eps: float,
     min_area: float = 9.0,
     hole_filter: Any = None,
+    backend: str = "auto",
 ) -> list[list[tuple[float, float]]]:
-    loops = _trace_mask_loops(mask, W, H)
     outers: list[list[tuple[float, float]]] = []
     holes: list[list[tuple[float, float]]] = []
     for lp in loops:
         area = _signed_area_2d(lp)
         if abs(area) < min_area:
             continue
-        simp = _simplify_simple_loop(lp, simplify_eps)
+        simp = _simplify_simple_loop(lp, simplify_eps, backend=backend)
         if area > 0.0:
             outers.append(simp)
         elif area < 0.0:
@@ -729,6 +844,22 @@ def _vectorize_mask_with_holes(
     return result
 
 
+def _vectorize_mask_with_holes(
+    mask: bytearray,
+    W: int,
+    H: int,
+    *,
+    simplify_eps: float,
+    min_area: float = 9.0,
+    hole_filter: Any = None,
+    backend: str = "auto",
+) -> list[list[tuple[float, float]]]:
+    loops = _trace_mask_loops(mask, W, H, backend=backend)
+    return _vectorize_loops_with_holes(
+        loops, simplify_eps=simplify_eps, min_area=min_area, hole_filter=hole_filter, backend=backend
+    )
+
+
 def extract_region_polygons(
     region_map: array,
     region_labels: list[int],
@@ -739,6 +870,9 @@ def extract_region_polygons(
     simplify_eps: float = 0.75,
     ink_alpha: bytearray | None = None,
     kage_map: bytearray | None = None,
+    regions_bbox: list[tuple[int, int, int, int]] | None = None,
+    regions_area: list[int] | None = None,
+    backend: str = "auto",
 ) -> list[GPFillPolygon]:
     """Convert labeled regions into depth-ordered GPv3 polygons with visibility-safe transparent-hole bridging.
 
@@ -750,15 +884,6 @@ def extract_region_polygons(
     rids.sort(key=lambda r: (depths[r], r))
 
     N = W * H
-    rid_pixels: dict[int, list[int]] = {}
-    for i in range(N):
-        r = region_map[i]
-        if r > 0 and r < len(region_labels) and region_labels[r] > 0:
-            lst = rid_pixels.get(r)
-            if lst is None:
-                rid_pixels[r] = [i]
-            else:
-                lst.append(i)
 
     def _is_transparent_hole(lp: list[tuple[float, float]]) -> bool:
         p0, p1 = lp[0], lp[1]
@@ -771,12 +896,53 @@ def extract_region_polygons(
                 return False
         return True
 
+    lib = None if backend == "python" else _st._try_load_c_accel()
+    if lib is not None and rids:
+        n_regions = len(region_labels)
+        if regions_bbox is None or regions_area is None:
+            a_arr, _sx, _sy, bb_arr, _pm, _rg = _st._dispatch_stats_and_rag(region_map, W, H, n_regions, backend)
+            bboxes = [(bb_arr[r * 4], bb_arr[r * 4 + 1], bb_arr[r * 4 + 2], bb_arr[r * 4 + 3]) for r in range(n_regions)]
+            areas = [int(a_arr[r]) for r in range(n_regions)]
+        else:
+            bboxes = regions_bbox
+            areas = regions_area
+        out_polys: list[GPFillPolygon] = []
+        do_tuck = (ink_alpha is not None and len(ink_alpha) == N) or (kage_map is not None and len(kage_map) == N)
+        c99_oom = False
+        for rid in rids:
+            if areas[rid] < 4:
+                continue
+            loops = _trace_region_loops_c99(lib, region_map, ink_alpha, kage_map, W, H, rid, bboxes[rid], do_tuck)
+            if loops is None:
+                c99_oom = True
+                break
+            if not loops:
+                continue
+            polys = _vectorize_loops_with_holes(
+                loops, simplify_eps=simplify_eps, min_area=9.0, hole_filter=_is_transparent_hole, backend=backend
+            )
+            sw_id = region_labels[rid]
+            dep = depths[rid]
+            for poly in polys:
+                out_polys.append(GPFillPolygon(swatch_id=sw_id, points_2d=poly, depth=dep))
+        if not c99_oom:
+            return out_polys
+
+    rid_pixels: dict[int, list[int]] = {}
+    for i in range(N):
+        r = region_map[i]
+        if r > 0 and r < len(region_labels) and region_labels[r] > 0:
+            lst = rid_pixels.get(r)
+            if lst is None:
+                rid_pixels[r] = [i]
+            else:
+                lst.append(i)
+
     d8 = ((1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1))
-    d4 = ((1, 0), (-1, 0), (0, 1), (0, -1))
     has_ink = ink_alpha is not None and len(ink_alpha) == N
     has_kage = kage_map is not None and len(kage_map) == N
 
-    out_polys: list[GPFillPolygon] = []
+    out_polys = []
     mask = bytearray(N)
     for rid in rids:
         pix = rid_pixels.get(rid)
@@ -803,7 +969,7 @@ def extract_region_polygons(
                             mask[ni] = 1
                             extra_idx.append(ni)
         polys = _vectorize_mask_with_holes(
-            mask, W, H, simplify_eps=simplify_eps, min_area=9.0, hole_filter=_is_transparent_hole
+            mask, W, H, simplify_eps=simplify_eps, min_area=9.0, hole_filter=_is_transparent_hole, backend="python"
         )
         for idx in pix:
             mask[idx] = 0
@@ -818,11 +984,11 @@ def extract_region_polygons(
 
 
 def extract_binary_mask_polygons(
-    alpha_mask: bytearray, W: int, H: int, *, thresh: int = 128, simplify_eps: float = 0.85
+    alpha_mask: bytearray, W: int, H: int, *, thresh: int = 128, simplify_eps: float = 0.85, backend: str = "auto"
 ) -> list[list[tuple[float, float]]]:
     """Vectorize a binary shadow alpha mask preserving ring-shaped shadow interior holes cleanly."""
     mask = bytearray(1 if a >= thresh else 0 for a in alpha_mask)
-    return _vectorize_mask_with_holes(mask, W, H, simplify_eps=simplify_eps, min_area=4.0, hole_filter=None)
+    return _vectorize_mask_with_holes(mask, W, H, simplify_eps=simplify_eps, min_area=4.0, hole_filter=None, backend=backend)
 
 
 def _is_cropped_border(
@@ -960,11 +1126,11 @@ def propagate_gp_sequence_2d(
                         rads_px = [min(4.5, max(min_rad, r * scale)) for r in st.radii] if st.radii else [1.6] * len(pts_px)
                         polylines.append((pts_px, rads_px, st.color_srgb, st.cyclic))
             for (_fid, fcol), grp_polys in fill_groups.items():
-                _fill_compound_polygons_rgba(canvas, W, H, grp_polys, fcol, overwrite=False)
+                _fill_compound_polygons_rgba(canvas, W, H, grp_polys, fcol, overwrite=False, backend=backend)
             for pts_px, fcol in single_fills:
-                _fill_compound_polygons_rgba(canvas, W, H, [pts_px], fcol, overwrite=False)
+                _fill_compound_polygons_rgba(canvas, W, H, [pts_px], fcol, overwrite=False, backend=backend)
             for pts_px, rads_px, scol, cyc in polylines:
-                _draw_polyline_rgba(canvas, W, H, pts_px, rads_px, scol, cyclic=cyc)
+                _draw_polyline_rgba(canvas, W, H, pts_px, rads_px, scol, cyclic=cyc, backend=backend)
         line_rgbas.append(canvas)
 
         if fr.seed_strokes:
@@ -987,12 +1153,12 @@ def propagate_gp_sequence_2d(
                         else:
                             grp.append(pts_px)
                     else:
-                        _fill_polygon_rgba(sbuf, W, H, pts_px, bgra_col)
+                        _fill_polygon_rgba(sbuf, W, H, pts_px, bgra_col, backend=backend)
                 else:
                     rads_px = [max(1.0, r * scale) for r in st.radii] if st.radii else [1.5] * len(pts_px)
-                    _draw_polyline_rgba(sbuf, W, H, pts_px, rads_px, bgra_col, cyclic=st.cyclic)
+                    _draw_polyline_rgba(sbuf, W, H, pts_px, rads_px, bgra_col, cyclic=st.cyclic, backend=backend)
             for (_fid, bgra_col), grp_polys in seed_fill_groups.items():
-                _fill_compound_polygons_rgba(sbuf, W, H, grp_polys, bgra_col, overwrite=True)
+                _fill_compound_polygons_rgba(sbuf, W, H, grp_polys, bgra_col, overwrite=True, backend=backend)
             if wrote_seed:
                 seed_bgras[t] = sbuf
 
@@ -1003,8 +1169,8 @@ def propagate_gp_sequence_2d(
                 if bcol[3] <= 0:
                     continue
                 pts_px = [_to_px(u, v) for u, v in st.points]
-                _draw_polyline_rgba(bbuf, W, H, pts_px, [1.5] * len(pts_px), (255, 0, 255, 255), cyclic=st.cyclic)
-            barrier_masks[t] = _st.bgra_to_barrier_mask(bbuf, W, H)
+                _draw_polyline_rgba(bbuf, W, H, pts_px, [1.5] * len(pts_px), (255, 0, 255, 255), cyclic=st.cyclic, backend=backend)
+            barrier_masks[t] = _st.bgra_to_barrier_mask(bbuf, W, H, backend=backend)
         elif held_barrier_frames and t not in held_barrier_frames:
             barrier_masks[t] = bytearray(W * H)
 
@@ -1025,7 +1191,7 @@ def propagate_gp_sequence_2d(
     swatches: list[Swatch] = []
     keyframe_edits: dict[int, dict[int, int]] = {}
     for t, sbuf in sorted(seed_bgras.items()):
-        edits = _st.extract_seeds_from_bgra(cache.frames[t], sbuf, palette_map, swatches)
+        edits = _st.extract_seeds_from_bgra(cache.frames[t], sbuf, palette_map, swatches, backend=backend)
         if edits:
             keyframe_edits[t] = edits
 
@@ -1063,6 +1229,8 @@ def propagate_gp_sequence_2d(
     for t, fr_num in enumerate(frame_nums):
         fa = cache.frames[t]
         depths = [ri.depth for ri in fa.regions]
+        bboxes = [ri.bbox for ri in fa.regions]
+        areas = [ri.area for ri in fa.regions]
         polys_px = extract_region_polygons(
             fa.region_map,
             result.region_labels[t],
@@ -1072,6 +1240,9 @@ def propagate_gp_sequence_2d(
             simplify_eps=simplify_eps,
             ink_alpha=fa.ink_alpha,
             kage_map=fa.kage_map,
+            regions_bbox=bboxes,
+            regions_area=areas,
+            backend=backend,
         )
         fill_polygons[fr_num] = [
             GPFillPolygon(
@@ -1083,15 +1254,18 @@ def propagate_gp_sequence_2d(
         ]
         if cel_shadow_enabled:
             sh_alpha = _st.compute_cel_shadow(
-                result.render_frame(t), W, H, light_x=lx, light_y=ly, width_px=shadow_width_px, backend=backend
+                result.render_frame(t, backend=backend), W, H, light_x=lx, light_y=ly, width_px=shadow_width_px, backend=backend
             )
-            sh_px = extract_binary_mask_polygons(sh_alpha, W, H, thresh=128, simplify_eps=simplify_eps + 0.15)
+            sh_px = extract_binary_mask_polygons(
+                sh_alpha, W, H, thresh=128, simplify_eps=simplify_eps + 0.15, backend=backend
+            )
             shadow_polygons[fr_num] = [[_to_world(x, y) for x, y in lp] for lp in sh_px]
 
     raw_flagged = result.flagged_regions(0.65)
     low_conf_regions: dict[int, list[int]] = {}
     flagged_loops_2d: dict[int, list[list[tuple[float, float]]]] = {}
     flagged_region_loops_2d: dict[int, list[tuple[int, list[list[tuple[float, float]]]]]] = {}
+    lib_flag = None if backend == "python" else _st._try_load_c_accel()
     for t, rids in raw_flagged.items():
         if t >= len(frame_nums):
             continue
@@ -1107,8 +1281,20 @@ def propagate_gp_sequence_2d(
         all_loops_2d: list[list[tuple[float, float]]] = []
         reg_loops_list: list[tuple[int, list[list[tuple[float, float]]]]] = []
         for rid in ordered_rids:
-            fmask = bytearray(1 if rm[i] == rid else 0 for i in range(W * H))
-            loops_px = _trace_mask_loops(fmask, W, H)
+            bb = fr_t.regions[rid].bbox
+            loops_px = _trace_region_loops_c99(lib_flag, rm, None, None, W, H, rid, bb, do_tuck=False) if lib_flag is not None else None
+            if loops_px is None:
+                x0, y0, x1, y1 = bb
+                bw, bh = x1 - x0 + 1, y1 - y0 + 1
+                sub = bytearray(bw * bh)
+                for ly in range(bh):
+                    g_off = (y0 + ly) * W + x0
+                    l_off = ly * bw
+                    for lx in range(bw):
+                        if rm[g_off + lx] == rid:
+                            sub[l_off + lx] = 1
+                raw_sub_loops = _trace_mask_loops(sub, bw, bh, backend="python")
+                loops_px = [[(x + x0, y + y0) for x, y in lp] for lp in raw_sub_loops]
             r_loops_2d: list[list[tuple[float, float]]] = []
             for lp in loops_px:
                 if abs(_signed_area_2d(lp)) < 9.0:
@@ -1198,13 +1384,53 @@ def _jacobi_eig3(m: list[list[float]]) -> tuple[list[float], list[list[float]]]:
     return vals, vecs
 
 
+def _layer_matrix_rows(layer: Any) -> tuple[tuple[float, float, float, float], ...] | None:
+    mat = getattr(layer, "matrix_local", None)
+    if mat is None:
+        return None
+    try:
+        r0 = (float(mat[0][0]), float(mat[0][1]), float(mat[0][2]), float(mat[0][3]))
+        r1 = (float(mat[1][0]), float(mat[1][1]), float(mat[1][2]), float(mat[1][3]))
+        r2 = (float(mat[2][0]), float(mat[2][1]), float(mat[2][2]), float(mat[2][3]))
+        if (
+            abs(r0[0] - 1.0) < 1e-7 and abs(r0[1]) < 1e-7 and abs(r0[2]) < 1e-7 and abs(r0[3]) < 1e-7
+            and abs(r1[0]) < 1e-7 and abs(r1[1] - 1.0) < 1e-7 and abs(r1[2]) < 1e-7 and abs(r1[3]) < 1e-7
+            and abs(r2[0]) < 1e-7 and abs(r2[1]) < 1e-7 and abs(r2[2] - 1.0) < 1e-7 and abs(r2[3]) < 1e-7
+        ):
+            return None
+        return (r0, r1, r2)
+    except Exception:
+        return None
+
+
 def _detect_drawing_plane(line_layer: Any) -> DrawingPlane3D:
     """Fit the best 2D drawing plane in GP object space (exact axis snap for X-Z/X-Y/Y-Z, PCA for tilted planes)."""
     pts: list[tuple[float, float, float]] = []
+    mrows = _layer_matrix_rows(line_layer)
     for fr in line_layer.frames:
         d = getattr(fr, "drawing", None)
         if d is None:
             continue
+        attrs = getattr(d, "attributes", None)
+        pos_attr = attrs.get("position") if (attrs is not None and hasattr(attrs, "get")) else None
+        if pos_attr is not None and hasattr(pos_attr, "data") and hasattr(pos_attr.data, "foreach_get"):
+            np_pts = len(pos_attr.data)
+            if np_pts > 0:
+                pbuf = array("f", [0.0]) * (np_pts * 3)
+                pos_attr.data.foreach_get("vector", pbuf)
+                if mrows is None:
+                    for k in range(0, np_pts * 3, 3):
+                        pts.append((pbuf[k], pbuf[k + 1], pbuf[k + 2]))
+                else:
+                    r0, r1, r2 = mrows
+                    for k in range(0, np_pts * 3, 3):
+                        x, y, z = pbuf[k], pbuf[k + 1], pbuf[k + 2]
+                        pts.append((
+                            r0[0] * x + r0[1] * y + r0[2] * z + r0[3],
+                            r1[0] * x + r1[1] * y + r1[2] * z + r1[3],
+                            r2[0] * x + r2[1] * y + r2[2] * z + r2[3],
+                        ))
+                continue
         for s in d.strokes:
             for p in s.points:
                 pts.append(_layer_local_transform(line_layer, p.position))
@@ -1424,6 +1650,218 @@ def _evaluate_stroke_points_3d(
     return pts3, rads
 
 
+def _try_read_poly_strokes_bulk(
+    gp_obj: Any, layer: Any, drawing: Any, plane: DrawingPlane3D, layer_op: float
+) -> list[Stroke2D] | None:
+    """Fast bulk attribute read for GPv3 POLY drawings (skips per-point Python RNA wrappers)."""
+    attrs = getattr(drawing, "attributes", None)
+    if attrs is None or not hasattr(attrs, "get") or not hasattr(drawing, "curve_offsets"):
+        return None
+    pos_attr = attrs.get("position")
+    if pos_attr is None or not hasattr(pos_attr, "data") or not hasattr(pos_attr.data, "foreach_get"):
+        return None
+    n_st = len(drawing.strokes)
+    if n_st == 0:
+        return []
+    n_pts = len(pos_attr.data)
+    if n_pts == 0:
+        return []
+    ct_attr = attrs.get("curve_type")
+    if ct_attr is not None:
+        ct_buf = array("b", [1]) * n_st
+        try:
+            ct_attr.data.foreach_get("value", ct_buf)
+        except Exception:
+            return None
+        for c in ct_buf:
+            if c != 1:
+                return None
+
+    try:
+        co = drawing.curve_offsets
+        if len(co) == n_st + 1:
+            offsets = [int(co[i].value) for i in range(n_st + 1)]
+        else:
+            return None
+    except Exception:
+        return None
+    if offsets[0] != 0 or offsets[-1] > n_pts:
+        return None
+    for si in range(n_st):
+        if offsets[si] < 0 or offsets[si] > offsets[si + 1] or offsets[si + 1] > n_pts:
+            return None
+
+    pos_buf = array("f", [0.0]) * (n_pts * 3)
+    pos_attr.data.foreach_get("vector", pos_buf)
+
+    rad_attr = attrs.get("radius")
+    if rad_attr is not None and len(rad_attr.data) == n_pts:
+        rad_buf = array("f", [0.008]) * n_pts
+        rad_attr.data.foreach_get("value", rad_buf)
+    else:
+        rad_buf = array("f", [0.008]) * n_pts
+
+    op_attr = attrs.get("opacity")
+    if op_attr is not None and len(op_attr.data) == n_pts:
+        op_buf = array("f", [1.0]) * n_pts
+        op_attr.data.foreach_get("value", op_buf)
+    else:
+        op_buf = None
+
+    mi_attr = attrs.get("material_index")
+    if mi_attr is not None and len(mi_attr.data) == n_st:
+        mi_buf = array("i", [0]) * n_st
+        mi_attr.data.foreach_get("value", mi_buf)
+    else:
+        mi_buf = array("i", [0]) * n_st
+
+    cyc_attr = attrs.get("cyclic")
+    if cyc_attr is not None and len(cyc_attr.data) == n_st:
+        cyc_buf = [False] * n_st
+        cyc_attr.data.foreach_get("value", cyc_buf)
+    else:
+        cyc_buf = [False] * n_st
+
+    has_bl52_attrs = hasattr(drawing.strokes[0], "fill_id")
+    if has_bl52_attrs:
+        fid_attr = attrs.get("fill_id")
+        if fid_attr is not None and len(fid_attr.data) == n_st:
+            fid_buf = array("i", [0]) * n_st
+            fid_attr.data.foreach_get("value", fid_buf)
+        else:
+            fid_buf = array("i", [0]) * n_st
+        hs_attr = attrs.get("hide_stroke")
+        if hs_attr is not None and len(hs_attr.data) == n_st:
+            hs_buf = [False] * n_st
+            hs_attr.data.foreach_get("value", hs_buf)
+        else:
+            hs_buf = [False] * n_st
+        fop_attr = attrs.get("fill_opacity")
+        if fop_attr is not None and len(fop_attr.data) == n_st:
+            fop_buf = array("f", [1.0]) * n_st
+            fop_attr.data.foreach_get("value", fop_buf)
+        else:
+            fop_buf = None
+        fcol_attr = attrs.get("fill_color")
+        if fcol_attr is not None and len(fcol_attr.data) == n_st:
+            fcol_buf = array("f", [0.0]) * (n_st * 4)
+            try:
+                fcol_attr.data.foreach_get("color", fcol_buf)
+            except Exception:
+                return None
+        else:
+            fcol_buf = None
+    else:
+        fid_buf = array("i", [0]) * n_st
+        hs_buf = [False] * n_st
+        fop_buf = None
+        fcol_buf = None
+
+    # Pre-cache material table once per frame
+    slots = gp_obj.data.materials
+    mat_cache: list[tuple[bool, tuple[float, float, float, float], tuple[float, float, float, float], bool, bool] | None] = []
+    for m in slots:
+        if m is not None and m.grease_pencil is not None:
+            gp_m = m.grease_pencil
+            sc = gp_m.color
+            fc = gp_m.fill_color
+            mat_cache.append((
+                bool(getattr(gp_m, "hide", False)),
+                (float(sc[0]), float(sc[1]), float(sc[2]), float(sc[3])),
+                (float(fc[0]), float(fc[1]), float(fc[2]), float(fc[3])),
+                bool(getattr(gp_m, "show_stroke", True)),
+                bool(getattr(gp_m, "show_fill", False)),
+            ))
+        else:
+            mat_cache.append(None)
+
+    mrows = _layer_matrix_rows(layer)
+    ox, oy, oz = plane.origin
+    ux, uy, uz = plane.u_vec
+    vx, vy, vz = plane.v_vec
+    n_mats = len(mat_cache)
+    out: list[Stroke2D] = []
+
+    for si in range(n_st):
+        p0 = offsets[si]
+        p1 = offsets[si + 1]
+        if p1 <= p0:
+            continue
+        pts_op = max(op_buf[p0:p1]) if op_buf is not None else 1.0
+        mat_idx = mi_buf[si]
+        fill_id = int(fid_buf[si]) if has_bl52_attrs else 0
+        hide_stroke = bool(hs_buf[si]) if has_bl52_attrs else False
+        st_fill_op = float(fop_buf[si]) if fop_buf is not None else 1.0
+
+        mc = mat_cache[mat_idx] if 0 <= mat_idx < n_mats else None
+        if mc is not None:
+            m_hide, sc, fc, m_show_s, m_show_f = mc
+            if m_hide:
+                continue
+            if has_bl52_attrs:
+                show_stroke = not hide_stroke
+                show_fill = fill_id > 0
+                if fcol_buf is not None and fcol_buf[si * 4 + 3] > 0.0:
+                    mix_a = max(0.0, min(1.0, float(fcol_buf[si * 4 + 3])))
+                    fr_c = fc[0] * (1.0 - mix_a) + fcol_buf[si * 4 + 0] * mix_a
+                    fg_c = fc[1] * (1.0 - mix_a) + fcol_buf[si * 4 + 1] * mix_a
+                    fb_c = fc[2] * (1.0 - mix_a) + fcol_buf[si * 4 + 2] * mix_a
+                    fa_base = fc[3] if fc[3] > 0.0 else mix_a
+                else:
+                    fr_c, fg_c, fb_c, fa_base = fc
+                sa = linear_to_srgb_u8(sc[3] * pts_op * layer_op) if show_stroke else 0
+                fa = linear_to_srgb_u8(fa_base * st_fill_op * layer_op) if show_fill else 0
+                s_col = (linear_to_srgb_u8(sc[0]), linear_to_srgb_u8(sc[1]), linear_to_srgb_u8(sc[2]), sa)
+                f_col = (linear_to_srgb_u8(fr_c), linear_to_srgb_u8(fg_c), linear_to_srgb_u8(fb_c), fa)
+                is_filled = show_fill and fa > 20
+                eff_hide = hide_stroke
+            else:
+                sa = linear_to_srgb_u8(sc[3] * pts_op * layer_op) if m_show_s else 0
+                fa = linear_to_srgb_u8(fc[3] * st_fill_op * layer_op) if m_show_f else 0
+                s_col = (linear_to_srgb_u8(sc[0]), linear_to_srgb_u8(sc[1]), linear_to_srgb_u8(sc[2]), sa)
+                f_col = (linear_to_srgb_u8(fc[0]), linear_to_srgb_u8(fc[1]), linear_to_srgb_u8(fc[2]), fa)
+                is_filled = m_show_f and fa > 20
+                eff_hide = not m_show_s
+        else:
+            s_col = (16, 16, 18, linear_to_srgb_u8(pts_op * layer_op))
+            f_col = None
+            is_filled = False
+            eff_hide = hide_stroke
+
+        if s_col[3] <= 0 and not is_filled:
+            continue
+
+        pts: list[tuple[float, float]] = []
+        if mrows is None:
+            for pi in range(p0, p1):
+                k = pi * 3
+                dx = pos_buf[k] - ox
+                dy = pos_buf[k + 1] - oy
+                dz = pos_buf[k + 2] - oz
+                pts.append((dx * ux + dy * uy + dz * uz, dx * vx + dy * vy + dz * vz))
+        else:
+            r0, r1, r2 = mrows
+            for pi in range(p0, p1):
+                k = pi * 3
+                x, y, z = pos_buf[k], pos_buf[k + 1], pos_buf[k + 2]
+                dx = (r0[0] * x + r0[1] * y + r0[2] * z + r0[3]) - ox
+                dy = (r1[0] * x + r1[1] * y + r1[2] * z + r1[3]) - oy
+                dz = (r2[0] * x + r2[1] * y + r2[2] * z + r2[3]) - oz
+                pts.append((dx * ux + dy * uy + dz * uz, dx * vx + dy * vy + dz * vz))
+        rads = list(rad_buf[p0:p1])
+        out.append(
+            Stroke2D(
+                pts, rads, s_col,
+                is_filled=is_filled,
+                fill_color_srgb=(f_col if is_filled else None),
+                cyclic=bool(cyc_buf[si]),
+                fill_id=fill_id,
+                hide_stroke=eff_hide,
+            )
+        )
+    return out
+
+
 def _read_layer_strokes_2d(gp_obj: Any, layer: Any, frame_num: int, plane: DrawingPlane3D) -> list[Stroke2D]:
     fr = layer.get_frame_at(frame_num) if hasattr(layer, "get_frame_at") else None
     if fr is None:
@@ -1435,6 +1873,9 @@ def _read_layer_strokes_2d(gp_obj: Any, layer: Any, frame_num: int, plane: Drawi
     layer_op = float(getattr(layer, "opacity", 1.0))
     if layer_op <= 0.0:
         return []
+    bulk = _try_read_poly_strokes_bulk(gp_obj, layer, fr.drawing, plane, layer_op)
+    if bulk is not None:
+        return bulk
     out: list[Stroke2D] = []
     for st in fr.drawing.strokes:
         if len(st.points) == 0:
@@ -1496,6 +1937,50 @@ def _write_gpv3_polygons(
     drawing = frame.drawing
     sizes = [len(pts) for _mat_idx, pts in poly_items]
     drawing.add_strokes(sizes)
+
+    attrs = getattr(drawing, "attributes", None)
+    if (
+        attrs is not None
+        and hasattr(attrs, "get")
+        and hasattr(attrs, "new")
+        and attrs.get("position") is not None
+        and hasattr(attrs.get("position").data, "foreach_set")
+    ):
+        n_st = len(poly_items)
+        n_pts = sum(sizes)
+        ox, oy, oz = plane.origin
+        ux, uy, uz = plane.u_vec
+        vx, vy, vz = plane.v_vec
+        pos = array("f")
+        midx = array("i")
+        for mat_idx, pts in poly_items:
+            midx.append(int(mat_idx))
+            for u, v in pts:
+                pos.append(ox + u * ux + v * vx)
+                pos.append(oy + u * uy + v * vy)
+                pos.append(oz + u * uz + v * vz)
+
+        def _ensure_attr(name: str, dtype: str, domain: str) -> Any:
+            a = attrs.get(name)
+            return a if a is not None else attrs.new(name=name, type=dtype, domain=domain)
+
+        attrs["position"].data.foreach_set("vector", pos)
+        _ensure_attr("radius", "FLOAT", "POINT").data.foreach_set("value", array("f", [0.002]) * n_pts)
+        _ensure_attr("opacity", "FLOAT", "POINT").data.foreach_set("value", array("f", [1.0]) * n_pts)
+        _ensure_attr("cyclic", "BOOLEAN", "CURVE").data.foreach_set("value", [True] * n_st)
+        _ensure_attr("material_index", "INT", "CURVE").data.foreach_set("value", midx)
+
+        s0 = drawing.strokes[0]
+        if hasattr(s0, "fill_id"):
+            _ensure_attr("fill_id", "INT", "CURVE").data.foreach_set("value", array("i", range(1, n_st + 1)))
+        if hasattr(s0, "hide_stroke"):
+            _ensure_attr("hide_stroke", "BOOLEAN", "CURVE").data.foreach_set("value", [True] * n_st)
+        if hasattr(s0, "fill_opacity"):
+            _ensure_attr("fill_opacity", "FLOAT", "CURVE").data.foreach_set("value", array("f", [1.0]) * n_st)
+        if hasattr(drawing, "tag_positions_changed"):
+            drawing.tag_positions_changed()
+        return
+
     for si, (mat_idx, pts) in enumerate(poly_items):
         stroke = drawing.strokes[si]
         stroke.cyclic = True
