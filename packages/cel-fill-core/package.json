@@ -1,6 +1,6 @@
 {
   "name": "cel-fill-core",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "Zero-ML deterministic 2D cel animation flat-color gap-closing and cross-frame region propagation engine",
   "author": "Lumonopolis",
   "license": "MIT",

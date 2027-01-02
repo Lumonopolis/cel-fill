@@ -3,8 +3,8 @@
 
 Syncs python/cel_fill/standalone.py and python/cel_fill/_accel.c into both plugin _engine/
 packages and writes deterministic ZIP archives to dist/:
-  - dist/krita-cel-fill-v0.4.0.zip   (includes explicit directory entries required by Krita PluginImporter!)
-  - dist/blender-cel-fill-v0.4.0.zip (Blender 4.2+/4.3+/5.x Extension format with blender_manifest.toml)
+  - dist/krita-cel-fill-v0.4.1.zip   (includes explicit directory entries required by Krita PluginImporter!)
+  - dist/blender-cel-fill-v0.4.1.zip (Blender 4.2+/4.3+/5.x Extension format with blender_manifest.toml)
 """
 from __future__ import annotations
 

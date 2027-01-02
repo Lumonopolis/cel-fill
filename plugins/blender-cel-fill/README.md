@@ -4,7 +4,7 @@ Deterministic cross-frame gap-closing flatting and anime `kage-sen` (red, blue, 
 
 ## Install
 
-1. Download `blender-cel-fill-v0.4.0.zip` from [GitHub Releases](https://github.com/Lumonopolis/cel-fill/releases) (or build it locally with `python3 scripts/build_plugins.py`).
+1. Download `blender-cel-fill-v0.4.1.zip` from [GitHub Releases](https://github.com/Lumonopolis/cel-fill/releases) (or build it locally with `python3 scripts/build_plugins.py`).
 2. In Blender, open **Edit → Preferences → Get Extensions → ▾ → Install from Disk...** and select the ZIP, or drag and drop the ZIP straight into Blender.
 3. Select any Grease Pencil object and open **3D Viewport → Sidebar (N) → Cel Fill**.
 

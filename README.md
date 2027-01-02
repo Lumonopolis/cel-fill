@@ -1,35 +1,35 @@
 # cel-fill
 
-**Paint the first frame and carry its colors through a hand-drawn shot.** Built for **prepared, closed drawings with artist review**: fill frame one, absorb colored `kage-sen` shadow trace lines, step flagged regions one at a time, seal open breaks, and export layered PSDs or native Krita / Blender flats. Your drawings stay local.
+**Quickly color a whole shot without painting every single frame.** Built for **prepared, closed drawings with artist review**: drop loose seed strokes on frame one, bridge ink gaps and `kage-sen` shadow lines automatically, step through flagged pockets with **Check**, swap palette colors live across the sequence, and export layered PSDs or native Krita / Blender flats. Your drawings stay local.
 
-[Open Studio](https://lumonopolis.github.io/cel-fill/) · [Watch the 26.5 s walkthrough (1080p)](https://lumonopolis.github.io/cel-fill/showcase/) · [Download Krita 5.3 & Blender 5.2 ZIPs](https://github.com/Lumonopolis/cel-fill/releases/latest) · [Benchmarks](BENCHMARKS.md)
+[Open Studio](https://lumonopolis.github.io/cel-fill/) · [Watch the 18 s walkthrough (1080p)](https://lumonopolis.github.io/cel-fill/showcase/) · [Download Krita 5.3 & Blender 5.2 ZIPs](https://github.com/Lumonopolis/cel-fill/releases/latest) · [Benchmarks](BENCHMARKS.md)
 
 <p align="center">
   <a href="https://lumonopolis.github.io/cel-fill/showcase/">
-    <img src="docs/assets/cel-fill-v04.webp" alt="cel-fill walkthrough: kage-sen shadow-line absorption, Krita 5.3 and Blender 5.2 native propagation, single-region Check stepping, and linked palette recoloring on Sendagaya Shino" width="100%" />
+    <img src="docs/assets/cel-fill-v04.webp" alt="Sendagaya Shino's 24-frame line-art sequence turns cleanly to cel-shaded flats from loose seed strokes in Krita, switches her vest to crimson across the shot in one click, and repeats the workflow inside Blender Grease Pencil" width="100%" />
   </a>
   <br />
-  <em>Preview — <a href="https://lumonopolis.github.io/cel-fill/showcase/">click to watch the full 26.5 s 1080p film</a> · <a href="https://lumonopolis.github.io/cel-fill/">Open Studio</a></em>
+  <em>Preview — <a href="https://lumonopolis.github.io/cel-fill/showcase/">click to watch the full 18 s 1080p film</a> · <a href="https://lumonopolis.github.io/cel-fill/">Open Studio</a></em>
 </p>
 
-The walkthrough demonstrates a 24-drawing anime sequence across `kage-sen` shadow-line absorption, Krita 5.3, Blender 5.2 Grease Pencil v3, single-region `Check` stepping, and live linked-palette recoloring. Sample animation uses *Sendagaya Shino* (pixiv Inc. VRoid Studio Sample Model, [CC0 1.0 Public Domain](web/demos/ATTRIBUTION.md)).
+The 18 s walkthrough shows a 24-frame anime shot smart-filled from loose seed strokes in Krita 5.3, recolored live from navy to a crimson vest across every frame, and completed with the same workflow inside Blender 5.2 Grease Pencil v3. Sample animation uses *Sendagaya Shino* (pixiv Inc. VRoid Studio Sample Model, [CC0 1.0 Public Domain](web/demos/ATTRIBUTION.md)).
 
 ---
 
 ## Why `cel-fill`
 
-Frame-by-frame flatting and shading burns hours per shot: paint-bucket tools leak through `2–8 px` stroke gaps, morphological closing pinches fingers and hair tips, rough clean-up drawings leave `20–30 px` open cuffs or sleeves, Krita Colorize Masks cannot animate across frames, `.ora` won't open natively in Clip Studio Paint / Photoshop / After Effects, and video-diffusion colorizers boil lines and destroy crisp palette indices.
+Frame-by-frame flatting and shading burns hours per shot: paint-bucket tools leak through `2–8 px` stroke gaps, morphological closing pinches fingers and hair tips, rough clean-up drawings leave `20–30 px` open cuffs or sleeves, per-frame colorizers don't animate across frames, `.ora` won't open natively in Clip Studio Paint / Photoshop / After Effects, and video-diffusion colorizers boil lines and destroy crisp palette indices.
 
-`cel-fill` solves 2D cel ink-and-paint finishing with pure deterministic geometry, region-graph matching, and zero-dependency binary exporters:
+`cel-fill` (`v0.4.1`) solves 2D cel ink-and-paint finishing with pure deterministic geometry, region-graph matching, and zero-dependency binary exporters:
 
-- **Closes hand-drawn gaps without pinching fine geometry:** ridge-gated hysteresis ink continuity + active skeleton endpoint/border bridging + trapped-ball exterior guarding closes `2–24 px` stroke gaps while keeping fine fingers, bangs, and collars sharp, with Voronoi under-stroke overfill eliminating white AA halos.
-- **Seal (`B`):** draw across a break that automatic gap closure misses. Seal guides stay hidden during playback and in every export. Undo and redo work on individual strokes.
-- **Cel shadows (`S`):** drag the sun around the light ball to cast a single shade inside each painted region. Set width, depth, and tint. PSD and ORA exports keep shadows on a separate Multiply layer; flat PNG bundles include shadow mattes.
+- **Closes hand-drawn gaps without pinching fine geometry:** ridge-gated hysteresis ink continuity + active skeleton endpoint/border bridging + trapped-ball exterior guarding closes `2–24 px` stroke gaps while keeping fine fingers, bangs, and collars sharp (`0.986` mean 1080p IoU in `9.2 ms/frame`), with Voronoi under-stroke overfill eliminating white AA halos.
+- **Seal (`B`):** draw across a break that automatic gap closure misses. Seal guides stay hidden during playback and in every export, with stroke undo/redo.
+- **Cel shadows (`S`):** drag the sun around the light ball to cast directional cel shadows inside each painted region. Set width, opacity, and tint; PSD and ORA exports keep shadows on a separate Multiply layer, and flat PNG bundles include shadow mattes.
 - **Zero-Dep Layered `.psd` Export (Single Frame & Sequence `.zip`):** PackBits-RLE multi-layer Adobe Photoshop `.psd` files with separate per-swatch flat layers, `Cel Shadows` (`Multiply`), and `Line Art` — opens natively in **Clip Studio Paint, Adobe Photoshop, Procreate, After Effects, and Krita**.
-- **In-Motion Animator Review & Live Linked Style Palette:** check flats in motion with drift-free `12 / 24 fps` playback (`Space`), dual onion skin (`O`: `t-1` blue / `t+1` green), uncertainty review (`C` / **To check**), `<5 ms` Live Linked Style Palette recoloring across all frames, and off-main-thread Web Worker WASM analysis so 1080p uploads stay responsive.
+- **Realtime WASM-SIMD128 Browser Studio (`7.4×` faster 1080p):** freestanding `41.6 KiB` (`42,550 B`) WebAssembly SIMD128 kernel analyzes 24 frames of `1920×1080` line art in `15.1 ms/frame` median (`0.79 ms` live click ripple) inside an off-main-thread Web Worker, alongside drift-free `12 / 24 fps` playback, dual onion skin (`O`), uncertainty triage (**To check** / `C`), and `< 5 ms` linked-palette recoloring.
 - **Anime `kage-sen` (Red / Blue / Green) trace-line absorption & auto-shading:** subtractive black/chroma ink separation with 2-ring AA fringe removal and black T-junction protection seals red highlight, blue 1st-shadow, and green 2nd-shadow trace lines as fill barriers, strips every trace pixel cleanly from line art, and can auto-derive Highlight / Shadow / Deep Shadow swatches directly from your base flats (`--kage-sen`, `--auto-shade-kage`).
-- **Fast Zero-Pip 1-Click Krita 5.3 & Blender 5.2 Extensions (tested):** native host wrappers use the bundled single-file C99 accelerator + Blender 5.2 GPv3 bulk `foreach_set` / `foreach_get` attributes and Krita `pixelDataAtTime` reads — finishing the 24-drawing Sendagaya Shino shot in **`1.67 s` first-click / `1.30 s` warm in Krita 5.3.3** (`0.23 s` 24-frame recolor) and **`2.4–2.8 s` in Blender 5.2.1 GPv3** (`RES=800`, `3.8 s` at `RES=1200`), with zero `pip`, zero NumPy, and zero Pillow.
-- **Zero-ML, zero-upload, bit-exact parity:** identical `0`-pixel-diff output across Python/C99, the freestanding `41.6 KiB` (`42,550 B`) WebAssembly SIMD128 core, Pure TypeScript, and the zero-dependency standalone plugin engine (C99 + float32-matched Pure Python stdlib) — plus byte-for-byte identical `.psd` output between Python and TypeScript.
+- **Fast Zero-Pip 1-Click Krita 5.3 & Blender 5.2 Plugins:** bundled C99 wrapper kernels + Blender 5.2 GPv3 bulk `foreach_set` / `foreach_get` attributes and Krita `pixelDataAtTime` reads finish the 24-frame Sendagaya Shino shot in **`1.67 s` first-click / `1.30 s` warm in Krita 5.3.3** (`0.23 s` 24-frame recolor) and **`2.36–2.75 s` in Blender 5.2.1 GPv3** (`RES=800`, `3.78 s` at `RES=1200` — `43–50.5×` faster), with zero `pip`, zero NumPy, and zero Pillow inside the plugins.
+- **Zero-ML, zero-upload, bit-exact parity:** `0` pixel diffs across `283.2M` checked pixels spanning Python/C99, the `41.6 KiB` WASM-SIMD128 core, Pure TypeScript, and the standalone plugin engine (C99 + float32-matched Pure Python stdlib) — plus byte-for-byte identical `.psd` output between Python and TypeScript.
 
 ![cel-fill Browser Studio running Sendagaya Shino (CC0 1.0) locally in WebAssembly SIMD128](docs/assets/studio-hero-shino.png)
 
@@ -37,13 +37,13 @@ Frame-by-frame flatting and shading burns hours per shot: paint-bucket tools lea
 
 Every export runs 100% locally in both the Browser Studio and Python CLI:
 
-- **Layered Frame (`.psd`) & Layered Sequence (`.psd .zip`)** — PackBits-RLE multi-layer Adobe `.psd` (`Line Art` + optional `Cel Shadows [Multiply]` + per-swatch flat layers) for Clip Studio Paint, Photoshop, Procreate, After Effects, and Krita.
-- **Transparent Flat PNG Sequence (`.zip`)** — ready to import beneath line art in Krita (`File -> Import Animation Frames`), OpenToonz/Tahoma2D, Blender, or Toon Boom (includes `shadows/` matte PNGs when Cel Shadows are enabled).
+- **Layered Frame (`.psd`) & Sequence (`.psd .zip`)** — PackBits-RLE multi-layer Adobe `.psd` (`Line Art` + optional `Cel Shadows [Multiply]` + per-swatch flat layers) for Clip Studio Paint, Photoshop, Procreate, After Effects, and Krita.
+- **Transparent Flat PNG Sequence (`.zip`)** — ready to import beneath line art in Krita, OpenToonz/Tahoma2D, Blender, or Toon Boom (includes `shadows/` mattes when enabled).
 - **Per-Color Alpha Mattes (`.zip`)** — isolated per-swatch matte sequences for compositing.
 - **Layered OpenRaster (`.ora`)** — line art + optional `svg:multiply` `Cel Shadows` + color-separated flat layers.
 - **Animated Spritesheet + JSON Manifest (`.zip`)** — frame/palette metadata for Godot, Unity, or Aseprite.
-- **Krita 5.3 Animation DockWidget (`dist/krita-cel-fill-v0.4.0.zip`)** — zero-pip, zero-NumPy, zero-Pillow 1-click `.zip` plugin with live Linked Palette recoloring, `Cel Fill Barriers`, `kage-sen` absorption/auto-shading, hold-preserving line-keyframe mode, one-region-at-a-time `Check` stepping, and animated `Cel Fill Shadows`.
-- **Blender 5.2 Grease Pencil v3 Extension (`dist/blender-cel-fill-v0.4.0.zip`)** — zero-pip 1-click extension (`blender_manifest.toml`, GPL-3.0-or-later) generating Chaikin-smoothed, depth-ordered vector fill polygons (with visibility-safe Eberly transparent hole cutouts), single-region `Check` contour stepping, and per-object linked `CelFill_*` materials on `Cel Fill Flats`.
+- **Krita 5.3 Animation DockWidget (`krita-cel-fill-v0.4.1.zip`)** — zero-pip 1-click `.zip` plugin with live Linked Palette recoloring, `Cel Fill Barriers`, `kage-sen` absorption/auto-shading, hold-preserving line-keyframe mode, one-region-at-a-time `Check` stepping, and animated `Cel Fill Shadows`.
+- **Blender 5.2 Grease Pencil v3 Extension (`blender-cel-fill-v0.4.1.zip`)** — zero-pip 1-click extension (`GPL-3.0-or-later`) generating Chaikin-smoothed, depth-ordered vector fill polygons (with visibility-safe Eberly hole cutouts), single-region `Check` contour stepping with clean GPU state save/restore, and per-object linked `CelFill_*` materials on `Cel Fill Flats`.
 
 ## Quickstart
 
@@ -108,17 +108,17 @@ const psdBytes = exportLayeredPsd(cache, result, palette, 0, { enabled: true, wi
 ```
 
 ### 4. Krita 5.3 & Blender 5.2 Plugins (Tested, Zero-Pip 1-Click ZIP)
-Download ready-to-install `.zip` archives from [GitHub Releases](https://github.com/Lumonopolis/cel-fill/releases/latest) or build locally via `python3 scripts/build_plugins.py` (writes `dist/krita-cel-fill-v0.4.0.zip` and `dist/blender-cel-fill-v0.4.0.zip`):
-- **Krita 5.3:** `Tools -> Scripts -> Import Python Plugin from File...` -> select `krita-cel-fill-v0.4.0.zip`, restart, enable **Cel Fill Studio**, and open **`Settings -> Dockers -> Cel Fill`**. See [`plugins/krita-cel-fill/README.md`](plugins/krita-cel-fill/README.md).
-- **Blender 5.2 (Grease Pencil v3):** `Edit -> Preferences -> Get Extensions -> Install from Disk...` -> select `blender-cel-fill-v0.4.0.zip`, select a Grease Pencil object, and open **`3D Viewport -> Sidebar (N) -> Cel Fill`**. See [`plugins/blender-cel-fill/README.md`](plugins/blender-cel-fill/README.md).
+Download ready-to-install `.zip` archives from [GitHub Releases](https://github.com/Lumonopolis/cel-fill/releases/latest) or build locally via `python3 scripts/build_plugins.py` (writes `dist/krita-cel-fill-v0.4.1.zip` and `dist/blender-cel-fill-v0.4.1.zip`):
+- **Krita 5.3:** `Tools -> Scripts -> Import Python Plugin from File...` -> select `krita-cel-fill-v0.4.1.zip`, restart, enable **Cel Fill Studio**, and open **`Settings -> Dockers -> Cel Fill`**. See [`plugins/krita-cel-fill/README.md`](plugins/krita-cel-fill/README.md).
+- **Blender 5.2 (Grease Pencil v3):** `Edit -> Preferences -> Get Extensions -> Install from Disk...` -> select `blender-cel-fill-v0.4.1.zip`, select a Grease Pencil object, and open **`3D Viewport -> Sidebar (N) -> Cel Fill`**. See [`plugins/blender-cel-fill/README.md`](plugins/blender-cel-fill/README.md).
 
 ## Scope & Known Limitations
 
-- **Prepared, closed drawings with artist review:** `cel-fill` is designed for closed cleanup drawings (with barrier strokes on wide breaks) followed by artist review via `Check`. It is not a hands-off auto-colorizer for unclosed roughs.
-- **Unprepared open boundaries:** On raw sketches with wide open or missing outlines and no barriers or mid-shot seeds, `cel-fill` fails safe by leaving open shapes unfilled rather than bleeding paint across the canvas.
-- **`Check` review triage:** `Check` steps through flagged regions one at a time so artists can fix occasional mid-shot disocclusions or strand splits with a single keyframe dab; conservative flags can remain after real errors clear.
-- **Mid-shot air openings:** Empty-region merge recovery restores regions that return to a Key-0 empty shape; empty air opening mid-shot with no Key-0 counterpart is not auto-restored.
-- **Tested host versions:** Native acceptance is verified on **Krita 5.3.3** (GUI, clean exit `0` via window close and `File > Quit`) and **Blender 5.2.1 LTS** (Grease Pencil v3; `--command extension validate`, live Metal GPU `SpaceView3D` `Check` `POLYLINE_UNIFORM_COLOR` contour overlay verified with `--debug-gpu`, zero Python/GPU errors).
+- **Prepared, closed drawings with artist review:** Designed for closed cleanup drawings (with barrier strokes on wide breaks) followed by artist review via `Check` — not a hands-off auto-colorizer for open roughs.
+- **Unprepared open boundaries:** Fails safe by leaving open shapes unfilled rather than bleeding paint across the canvas.
+- **`Check` triage:** Steps through flagged pockets one at a time; conservative flags can remain after obvious errors clear.
+- **Mid-shot air openings:** Empty air opening mid-shot with no Key-0 counterpart is not auto-restored.
+- **Tested host versions:** Krita 5.3.3 GUI + Blender 5.2.1 LTS GPv3 (`--command extension validate`, live Metal GPU `SpaceView3D` `Check` overlay verified with `--debug-gpu`, zero errors).
 
 ## Development & Verification
 ```bash

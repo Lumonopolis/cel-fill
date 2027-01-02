@@ -3,8 +3,8 @@
 Self-contained deterministic cross-frame cel flat-color & anime `kage-sen` shadow-line propagator for Krita 5.2+ and 5.3+ (zero `pip`, zero NumPy, zero Pillow, zero ML).
 
 ## 1-Click Install
-1. Download `krita-cel-fill-v0.4.0.zip` (or build locally via `python3 scripts/build_plugins.py`).
-2. In Krita, open **`Tools → Scripts → Import Python Plugin from File...`** and select `krita-cel-fill-v0.4.0.zip`.
+1. Download `krita-cel-fill-v0.4.1.zip` (or build locally via `python3 scripts/build_plugins.py`).
+2. In Krita, open **`Tools → Scripts → Import Python Plugin from File...`** and select `krita-cel-fill-v0.4.1.zip`.
 3. Restart Krita and enable **Cel Fill Studio** in **`Settings → Configure Krita → Python Plugin Manager`**.
 4. Open the dockable panel via **`Settings → Dockers → Cel Fill`**.
 

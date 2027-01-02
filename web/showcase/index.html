@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>cel-fill — 26.5 s Walkthrough</title>
-  <meta name="description" content="Watch cel-fill absorb anime kage-sen shadow lines, propagate flats across Krita 5.3 and Blender 5.2 Grease Pencil v3, recolor across 24 frames, and run in-browser WebAssembly SIMD128.">
+  <title>cel-fill — 18 s Walkthrough</title>
+  <meta name="description" content="Watch cel-fill smart-fill a 24-frame Sendagaya Shino sequence from loose strokes in Krita, switch the vest to crimson across the whole shot, and run the same workflow in Blender Grease Pencil.">
   <style>
     @font-face {
       font-family: "Jost";
@@ -102,7 +102,7 @@
   <header class="bar">
     <div class="brand">
       <h1>cel·fill</h1>
-      <span>26.5 s walkthrough · 1920×1080</span>
+      <span>18 s walkthrough · 1920×1080</span>
     </div>
     <nav class="actions" aria-label="Links">
       <a class="btn primary" href="../">Open Studio</a>
@@ -112,12 +112,20 @@
   </header>
   <main class="stage">
     <video id="showcase-video" controls playsinline preload="metadata" poster="poster.png">
-      <source src="cel-fill-v04.mp4" type="video/mp4">
+      <source id="showcase-source" src="cel-fill-v04.mp4" type="video/mp4">
       <track kind="captions" src="cel-fill.vtt" srclang="en" label="English">
     </video>
   </main>
   <p class="credit">
     Sample animation: <em>Sendagaya Shino</em> — VRoid Studio Sample Model by pixiv Inc. (<a href="https://creativecommons.org/publicdomain/zero/1.0/">CC0 1.0 Public Domain</a>).
   </p>
+  <script>
+    if (window.matchMedia("(max-width: 720px)").matches) {
+      const s = document.getElementById("showcase-source");
+      const v = document.getElementById("showcase-video");
+      s.src = "cel-fill-v04-phone.mp4";
+      v.load();
+    }
+  </script>
 </body>
 </html>

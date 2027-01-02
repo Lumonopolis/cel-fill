@@ -246,8 +246,8 @@ def test_build_plugins_real_krita_importer_zero_numpy_and_safety():
         stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20,
     )
     assert build_res.returncode == 0, build_res.stderr
-    krita_zip = PROJECT_ROOT / "dist" / "krita-cel-fill-v0.4.0.zip"
-    blender_zip = PROJECT_ROOT / "dist" / "blender-cel-fill-v0.4.0.zip"
+    krita_zip = PROJECT_ROOT / "dist" / "krita-cel-fill-v0.4.1.zip"
+    blender_zip = PROJECT_ROOT / "dist" / "blender-cel-fill-v0.4.1.zip"
     assert krita_zip.is_file() and blender_zip.is_file()
 
     docker_src = (PROJECT_ROOT / "plugins/krita-cel-fill/krita_cel_fill/docker.py").read_text(encoding="utf-8")
@@ -811,14 +811,14 @@ def test_blender_gpv3_eberly_hole_bridging_zero_crossings_and_shadow_holes():
 
 @pytest.mark.skipif(_find_blender() is None, reason="Blender 4.3+/5.x not installed")
 def test_real_blender_5_extension_validate_install_guards_and_hole_cutout():
-    """Install blender-cel-fill-v0.4.0.zip inside REAL Blender 5.2.1 LTS and verify safety, multi-object isolation, & donut holes."""
+    """Install blender-cel-fill-v0.4.1.zip inside REAL Blender 5.2.1 LTS and verify safety, multi-object isolation, & donut holes."""
     blender = _find_blender()
     assert blender is not None
     subprocess.run(
         [sys.executable, str(PROJECT_ROOT / "scripts/build_plugins.py")],
         stdin=subprocess.DEVNULL, check=True, timeout=20,
     )
-    zip_path = PROJECT_ROOT / "dist" / "blender-cel-fill-v0.4.0.zip"
+    zip_path = PROJECT_ROOT / "dist" / "blender-cel-fill-v0.4.1.zip"
 
     val = subprocess.run(
         [blender, "--background", "--factory-startup", "--command", "extension", "validate", str(zip_path)],

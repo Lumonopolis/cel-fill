@@ -1,6 +1,6 @@
 schema_version = "1.0.0"
 id = "cel_fill_gp"
-version = "0.4.0"
+version = "0.4.1"
 name = "Cel Fill — Grease Pencil v3 Propagator"
 tagline = "Cross-frame gap-closing flatting and kage-sen for Grease Pencil"
 maintainer = "Lumonopolis <https://github.com/Lumonopolis/cel-fill>"
